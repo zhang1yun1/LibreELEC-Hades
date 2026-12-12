@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+################################################################################
+# setup device defaults
+################################################################################
+
+  # Inherit Generic OpenGLES/GBM defaults
+    . "${PROJECT_DIR}/${PROJECT}/devices/OpenGLES/options"
+
+  # PlayStation 5 Oberon SoC/FLAVA3 kernel series (Linux 7.3.4)
+    LINUX="ps5"
+
+  # PS5 Oberon GPU is AMD RDNA2
+    GRAPHIC_DRIVERS="radeonsi"
+
+  # Out-of-tree PS5 NXP IW620 Wi-Fi driver (firmware is loaded from /flash/lib/nxp
+  # dumped at boot by ps5-linux-loader via firmware_class.path=/flash/lib)
+    ADDITIONAL_DRIVERS+=" ps5-mwifiex"

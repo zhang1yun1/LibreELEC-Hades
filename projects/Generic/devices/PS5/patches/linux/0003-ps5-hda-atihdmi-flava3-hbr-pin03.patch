@@ -1,0 +1,78 @@
+From a70006cd01b75398b08a5f42b697e2b4be2c5b8b Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Sun, 6 Dec 2026 12:42:33 +0800
+Subject: [PATCH] ALSA: hda/hdmi: enable HBR bitstream passthrough on PS5 FLAVA3 pin 0x03
+
+---
+ sound/hda/codecs/hdmi/atihdmi.c | 34 +++++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/sound/hda/codecs/hdmi/atihdmi.c b/sound/hda/codecs/hdmi/atihdmi.c
+index 44366f75d..046f07ed8 100644
+--- a/sound/hda/codecs/hdmi/atihdmi.c
++++ b/sound/hda/codecs/hdmi/atihdmi.c
+@@ -13,6 +13,10 @@
+ #include <sound/hda_codec.h>
+ #include "hda_local.h"
+ #include "hdmi_local.h"
++#ifdef CONFIG_X86_PS5
++/* drivers/ps5/hdmi.c; linux/ps5.h pulls in DRM headers that clash here. */
++void sceHdmiSetAudioStream(int channels, int rate, bool non_pcm);
++#endif
+ 
+ #define is_amdhdmi_rev3_or_later(codec) \
+ 	((codec)->core.vendor_id == 0x1002aa01 && \
+@@ -438,6 +442,18 @@ static int atihdmi_pin_hbr_setup(struct hda_codec *codec, hda_nid_t pin_nid,
+ 
+ 	WARN_ON(dev_id != 0);
+ 
++#ifdef CONFIG_X86_PS5
++	/*
++	 * PS5 rear HDMI (Pin 0x03 / DP-1) feeds AMD DCN2 DisplayPort audio
++	 * into the FLAVA3 (MN864739) bridge, which performs HDMI HBR
++	 * packetization itself from 8ch 192 kHz DP audio; enabling
++	 * ATI_HBR_ENABLE breaks FLAVA3 HBR output. Front USB-C DP
++	 * (Pin 0x05 / DP-2) uses standard native DP HBR.
++	 */
++	if (pin_nid == 0x03)
++		hbr = false;
++#endif
++
+ 	hbr_ctl = snd_hda_codec_read(codec, pin_nid, 0, ATI_VERB_GET_HBR_CONTROL, 0);
+ 	if (hbr_ctl >= 0 && (hbr_ctl & ATI_HBR_CAPABLE)) {
+ 		if (hbr)
+@@ -467,6 +483,8 @@ static int atihdmi_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 				hda_nid_t pin_nid, int dev_id,
+ 				u32 stream_tag, int format)
+ {
++	int err;
++
+ 	if (is_amdhdmi_rev3_or_later(codec)) {
+ 		int ramp_rate = 180; /* default as per AMD spec */
+ 		/* disable ramp-up/down for non-pcm as per AMD spec */
+@@ -476,8 +494,20 @@ static int atihdmi_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
+ 		snd_hda_codec_write(codec, cvt_nid, 0, ATI_VERB_SET_RAMP_RATE, ramp_rate);
+ 	}
+ 
+-	return snd_hda_hdmi_setup_stream(codec, cvt_nid, pin_nid, dev_id,
+-					 stream_tag, format);
++	err = snd_hda_hdmi_setup_stream(codec, cvt_nid, pin_nid, dev_id,
++					stream_tag, format);
++#ifdef CONFIG_X86_PS5
++	if (!err && pin_nid == 0x03) {
++		/* HDA stream format: base rate, multiplier, divisor, channels */
++		int rate = (format & AC_FMT_BASE_44K ? 44100 : 48000) *
++			   (((format & AC_FMT_MULT_MASK) >> AC_FMT_MULT_SHIFT) + 1) /
++			   (((format & AC_FMT_DIV_MASK) >> AC_FMT_DIV_SHIFT) + 1);
++
++		sceHdmiSetAudioStream((format & AC_FMT_CHAN_MASK) + 1, rate,
++				      format & AC_FMT_TYPE_NON_PCM);
++	}
++#endif
++	return err;
+ }
+ 
+ 
+-- 
+2.47.3
+

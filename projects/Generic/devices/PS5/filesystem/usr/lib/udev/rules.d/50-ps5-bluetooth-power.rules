@@ -1,0 +1,3 @@
+# Disable autosuspend/power saving on PS5 Bluetooth (IW620)
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1286", ATTR{idProduct}=="2059", ATTR{power/control}="on", ATTR{power/autosuspend}="-1"
+ACTION=="add", SUBSYSTEM=="bluetooth", ATTR{power/control}="on"

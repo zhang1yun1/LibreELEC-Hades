@@ -1,0 +1,117 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2009-2014 Stephan Raue (stephan@openelec.tv)
+# Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
+
+StartProgressLog() {
+  if [ "${1}" = "spinner" ]; then
+    echo "*** ${3}" >>"${LOG}"
+  fi
+  StartProgress "$@"
+}
+
+# PlayStation 5: reboot -f exits Linux back to PS5 OS instead of rebooting into
+# LibreELEC. Once /storage is resized, formatted, and mounted back at /storage,
+# reload systemd generators (now that .please_resize_me is gone) and continue
+# straight into default.target (kodi.target) in the same boot.
+continue_to_kodi() {
+  sync
+  mount -o remount,ro /flash 2>/dev/null || true
+  rm -f /run/systemd/generator.early/default.target 2>/dev/null || true
+  /usr/bin/systemctl daemon-reload >/dev/kmsg 2>&1 || true
+  if /usr/bin/systemctl --no-block start kodi.target >/dev/kmsg 2>&1; then
+    echo "ps5-fs-resize: continuing directly into kodi.target without reboot" >/dev/kmsg 2>/dev/null || true
+    exit 0
+  fi
+}
+
+if [ -e /storage/.please_resize_me ]; then
+  . /usr/lib/libreelec/functions
+
+  hidecursor
+
+  mount -o remount,rw /flash
+  LOG=/flash/fs-resize.log
+  date -Iseconds >>"${LOG}"
+
+  if [ -d /storage/.kodi -o -d /storage/.config -o -d /storage/.cache ]; then
+    rm -f /storage/.please_resize_me
+    sync
+    echo "Resizing is not permitted - the system has already been initialised." | tee -a "${LOG}"
+    continue_to_kodi
+    reboot -f >/dev/null 2>&1
+  fi
+
+  grep "/storage " /proc/mounts >>"${LOG}"
+  PART=$(grep "/storage " /proc/mounts | cut -d" " -f1)
+  PARTNUM=$(cat "/sys/class/block/${PART#/dev/}/partition" 2>/dev/null)
+  DISK=""
+  if [ -n "${PARTNUM}" ]; then
+    DISK="/dev/$(basename "$(readlink -f "/sys/class/block/${PART#/dev/}/..")")"
+  else
+    PART=""
+  fi
+
+  rm -f /storage/.please_resize_me
+  sync
+
+  LABEL=$(blkid -o value -s LABEL "${PART}")
+  UUID=$(blkid -o value -s UUID "${PART}")
+
+  echo "DISK: ${DISK}  PART: ${PART}  NUMBER: ${PARTNUM}  LABEL: ${LABEL}  UUID: ${UUID}" >>"${LOG}"
+
+  SB_SLOT=/storage/.hades-secureboot/key
+  SB_KEEP=""
+  if [ -f "${SB_SLOT}" ] && [ ! -L "${SB_SLOT}" ] && [ ! -L /storage/.hades-secureboot ] &&
+     [ "$(stat -t "${SB_SLOT}" 2>/dev/null | awk '{ print $2 }')" = "4096" ] &&
+     [ "$(head -n 1 "${SB_SLOT}" 2>/dev/null)" = "hades-secureboot-slot 1" ]; then
+    SB_KEEP=/run/hades-sb-slot
+    (umask 077 && cp "${SB_SLOT}" "${SB_KEEP}") || SB_KEEP=""
+  fi
+
+  if [ -n "${DISK}" -a -n "${PART}" -a -n "${UUID}" ]; then
+    umount "${PART}"
+
+    echo "PARTITION RESIZING IN PROGRESS"
+    echo ""
+    echo "Please do not reboot or turn off your LibreELEC device!"
+    echo ""
+
+    StartProgressLog spinner "Resizing partition...   " "parted -s -f -m ${DISK} resizepart ${PARTNUM} 100% >>${LOG} 2>&1"
+    StartProgressLog spinner "Creating file system... " "mke2fs -F -q -t ext4 -m 0 -L \"${LABEL}\" -U \"${UUID}\" ${PART} >>${LOG} 2>&1"
+    StartProgressLog spinner "Checking file system... " "e2fsck -f -p ${PART} >>${LOG} 2>&1"
+    if [ -n "${SB_KEEP}" ]; then
+      SB_MNT=/run/hades-sb-mnt
+      if mkdir -p "${SB_MNT}" && mount -t ext4 "${PART}" "${SB_MNT}" &&
+         (umask 077 && mkdir -p "${SB_MNT}/.hades-secureboot" && cp "${SB_KEEP}" "${SB_MNT}/.hades-secureboot/key.new") &&
+         sync && [ "$(md5sum <"${SB_MNT}/.hades-secureboot/key.new")" = "$(md5sum <"${SB_KEEP}")" ] &&
+         mv -f "${SB_MNT}/.hades-secureboot/key.new" "${SB_MNT}/.hades-secureboot/key" && sync; then
+        echo "the key slot of Secure Boot is kept in the new file system" >>"${LOG}"
+      else
+        echo "hades-secureboot: the key slot could not be kept in the new storage" >/dev/kmsg 2>/dev/null
+        echo "the key slot of Secure Boot could not be kept in the new file system" | tee -a "${LOG}"
+      fi
+      umount "${SB_MNT}" 2>/dev/null
+      dd if=/dev/zero of="${SB_KEEP}" bs=4096 count=1 conv=notrunc 2>/dev/null
+      rm -f "${SB_KEEP}"
+    fi
+
+    if mount -t ext4 -o rw,noatime "${PART}" /storage >>"${LOG}" 2>&1 && grep -q " /storage " /proc/mounts; then
+      echo "ps5: /storage remounted ($(df -h /storage 2>/dev/null | tail -n 1)); continuing to kodi.target without reboot" >>"${LOG}"
+      continue_to_kodi
+    fi
+
+    echo "ps5: could not remount /storage after resize; falling back to reboot" >>"${LOG}"
+    StartProgress countdown "Rebooting in 15s...     " 15 "NOW"
+  else
+    echo "Partition was not detected - resizing aborted." | tee -a "${LOG}"
+    if grep -q " /storage " /proc/mounts; then
+      continue_to_kodi
+    fi
+    StartProgress countdown "Rebooting in 15s... " 15 "NOW"
+  fi
+  mount -o remount,ro /flash
+fi
+
+reboot -f >/dev/null 2>&1

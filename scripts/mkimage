@@ -70,7 +70,11 @@ STORAGE_PART_END=$((${STORAGE_PART_START} + (${STORAGE_SIZE} * 1024 * 1024 / 512
 if [ "${DISK_LABEL}" = "gpt" ]; then
   parted -s "${DISK}" -a min unit s mkpart system fat32 ${SYSTEM_PART_START} ${SYSTEM_PART_END}
   parted -s "${DISK}" -a min unit s mkpart storage ext4 ${STORAGE_PART_START} ${STORAGE_PART_END}
-  parted -s "${DISK}" set 1 legacy_boot on
+  if [ "${DEVICE}" = "PS5" ]; then
+    parted -s "${DISK}" set 1 esp on
+  else
+    parted -s "${DISK}" set 1 legacy_boot on
+  fi
 else
   parted -s "${DISK}" -a min unit s mkpart primary fat32 ${SYSTEM_PART_START} ${SYSTEM_PART_END}
   parted -s "${DISK}" -a min unit s mkpart primary ext4 ${STORAGE_PART_START} ${STORAGE_PART_END}
@@ -78,7 +82,7 @@ else
 fi
 sync
 
-if [ "${BOOTLOADER}" = "syslinux" ]; then
+if [ "${BOOTLOADER}" = "syslinux" -a "${DEVICE}" != "PS5" ]; then
   # write mbr
   echo "image: writing mbr..."
   dd bs=440 count=1 conv=fsync,notrunc if="${TOOLCHAIN}/share/syslinux/gptmbr.bin" of="${DISK}" >"${SAVE_ERROR}" 2>&1 || show_error
@@ -117,7 +121,7 @@ echo "image: merging part2 into disk image..."
 dd if="${IMG_TMP}/part2.ext4" of="${DISK}" bs=512 seek="${STORAGE_PART_START}" conv=fsync,notrunc >"${SAVE_ERROR}" 2>&1 || show_error
 
 # create disk image for virtual appliance
-if [ "${PROJECT}" = "Generic" ]; then
+if [ "${PROJECT}" = "Generic" -a "${DEVICE}" != "PS5" ]; then
   echo "image: creating open virtual appliance..."
   # duplicate ${DISK} so anything we do to it directly doesn't effect original
   dd if="${DISK}" of="${DISK_BASENAME}.tmp" bs=1M conv=fsync >"${SAVE_ERROR}" 2>&1 || show_error
@@ -136,7 +140,9 @@ alias mmd='mmd -i "${IMG_TMP}/part1.fat"'
 # create filesystem on part1
 echo "image: creating filesystem on part1..."
 
-if [ "${BOOTLOADER}" = "syslinux" -o "${BOOTLOADER}" = "bcm2835-bootloader" -o "${BOOTLOADER}" = "u-boot" ]; then
+if [ "${DEVICE}" = "PS5" ]; then
+  mkfs.fat -F 32 -n "${DISTRO_BOOTLABEL}" -i "${UUID_SYSTEM//-/}" "${IMG_TMP}/part1.fat" >"${SAVE_ERROR}" 2>&1 || show_error
+elif [ "${BOOTLOADER}" = "syslinux" -o "${BOOTLOADER}" = "bcm2835-bootloader" -o "${BOOTLOADER}" = "u-boot" ]; then
   mformat -i "${IMG_TMP}/part1.fat" -v "${DISTRO_BOOTLABEL}" -N "${UUID_SYSTEM//-/}" :: >"${SAVE_ERROR}" 2>&1 || show_error
 fi
 sync
@@ -321,11 +327,13 @@ EOF
 
   mcopy "${IMG_TMP}/syslinux.cfg" :: >"${SAVE_ERROR}" 2>&1 || show_error
 
-  # install syslinux
-  echo "image: installing syslinux to part1..."
-  syslinux.mtools -i "${IMG_TMP}/part1.fat" >"${SAVE_ERROR}" 2>&1 || show_error
-  # Hades: the look of the BIOS menu, which syslinux.cfg includes (packages/tools/syslinux)
-  mcopy -s "${TOOLCHAIN}/share/syslinux/hades" :: >"${SAVE_ERROR}" 2>&1 || show_error
+  if [ "${DEVICE}" != "PS5" ]; then
+    # install syslinux
+    echo "image: installing syslinux to part1..."
+    syslinux.mtools -i "${IMG_TMP}/part1.fat" >"${SAVE_ERROR}" 2>&1 || show_error
+    # Hades: the look of the BIOS menu, which syslinux.cfg includes (packages/tools/syslinux)
+    mcopy -s "${TOOLCHAIN}/share/syslinux/hades" :: >"${SAVE_ERROR}" 2>&1 || show_error
+  fi
 
   # copy files
   echo "image: copying files to part1..."
@@ -333,6 +341,33 @@ EOF
   mcopy "${TARGET_IMG}/${BUILD_NAME}.system" ::/SYSTEM >"${SAVE_ERROR}" 2>&1 || show_error
   mcopy "${RELEASE_DIR}/target/KERNEL.md5" "::/${KERNEL_NAME}.md5" >"${SAVE_ERROR}" 2>&1 || show_error
   mcopy "${RELEASE_DIR}/target/SYSTEM.md5" ::/SYSTEM.md5 >"${SAVE_ERROR}" 2>&1 || show_error
+
+  if [ "${DEVICE}" = "PS5" ]; then
+    echo "image: creating PlayStation 5 boot files..."
+    mcopy "${TARGET_IMG}/${BUILD_NAME}.kernel" ::/bzImage >"${SAVE_ERROR}" 2>&1 || show_error
+    if [ -f "${TARGET_IMG}/${BUILD_NAME}.initrd" ]; then
+      mcopy "${TARGET_IMG}/${BUILD_NAME}.initrd" ::/initrd.img >"${SAVE_ERROR}" 2>&1 || show_error
+    else
+      printf '' | cpio -o -H newc --quiet | zstd -19 >"${IMG_TMP}/initrd.img" || show_error
+      mcopy "${IMG_TMP}/initrd.img" ::/initrd.img >"${SAVE_ERROR}" 2>&1 || show_error
+    fi
+    cat <<EOF >"${IMG_TMP}/cmdline.txt"
+boot=UUID=${UUID_SYSTEM} disk=UUID=${UUID_STORAGE} portable quiet console=ttyTitania0 console=tty0 mitigations=off idle=halt preempt=full firmware_class.path=/flash/lib hdmi.allm=0 hdmi.allm_avi=2 usbc_dp.enable=1 usbc_dp.extra_device=0639:0000-ffff,2109:0000-ffff,04b4:0000-ffff,0bda:0000-ffff,048d:0000-ffff
+EOF
+    mcopy "${IMG_TMP}/cmdline.txt" ::/cmdline.txt >"${SAVE_ERROR}" 2>&1 || show_error
+    cat <<EOF >"${IMG_TMP}/vram.txt"
+0x20000000
+EOF
+    mcopy "${IMG_TMP}/vram.txt" ::/vram.txt >"${SAVE_ERROR}" 2>&1 || show_error
+    cat <<'EOF' >"${IMG_TMP}/kexec.sh"
+#!/bin/sh
+set -e
+DIR=$(cd "$(dirname "$0")" && pwd)
+kexec -l "$DIR/bzImage" --initrd="$DIR/initrd.img" --command-line="$(cat "$DIR/cmdline.txt")"
+kexec -e
+EOF
+    mcopy "${IMG_TMP}/kexec.sh" ::/kexec.sh >"${SAVE_ERROR}" 2>&1 || show_error
+  fi
 
   mmd EFI EFI/BOOT >"${SAVE_ERROR}" 2>&1 || show_error
   # Hades: 64-bit UEFI boots GRUB built from source instead of the prebuilt syslinux EFI
@@ -457,7 +492,7 @@ echo "image: merging part1 into disk image..."
 dd if="${IMG_TMP}/part1.fat" of="${DISK}" bs=512 seek="${SYSTEM_PART_START}" conv=fsync,notrunc >"${SAVE_ERROR}" 2>&1 || show_error
 
 # finalize virtual appliance
-if [ "${PROJECT}" = "Generic" ]; then
+if [ "${PROJECT}" = "Generic" -a "${DEVICE}" != "PS5" ]; then
   # change syslinux default to 'run'
   echo "image: modifying files on part1 for open virtual appliance..."
   sed -e "/DEFAULT/ s/installer/run/" -i "${IMG_TMP}/syslinux.cfg"

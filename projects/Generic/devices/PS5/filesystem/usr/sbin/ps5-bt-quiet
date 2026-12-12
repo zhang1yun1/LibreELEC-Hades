@@ -1,0 +1,24 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-only
+
+i=0
+while [ "${i}" -lt 15 ]; do
+  for h in /sys/class/bluetooth/hci*; do
+    [ -e "${h}" ] && break 2
+  done
+  sleep 1
+  i=$((i + 1))
+done
+
+for h in /sys/class/bluetooth/hci*; do
+  [ -e "${h}/address" ] || continue
+  idx="${h##*hci}"
+  addr=$(cat "${h}/address")
+  if [ "${addr}" = "00:00:00:00:00:00" ]; then
+    hciconfig "hci${idx}" down 2>/dev/null || btmgmt -i "${idx}" power off 2>/dev/null || true
+  else
+    bluetoothctl -- select "${addr}" >/dev/null 2>&1 || true
+    bluetoothctl -- power on >/dev/null 2>&1 || true
+  fi
+done

@@ -1,0 +1,37 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-only
+# Work around cold-boot black screen on FLAVA3 HDMI 2.0 (FRL rate 0) sinks
+# that fail to lock when the first modeset jumps straight into 4K60 TMDS
+# (>340 MHz scrambling). Briefly set 1080p@60 (148.5 MHz, no scrambling)
+# once per boot so the sink/FLAVA3 make a clean scramble 0 -> 1 transition
+# when fbcon/Kodi restores 4K60.
+
+STAMP=/run/ps5-hdmi-kick.done
+[ -e "${STAMP}" ] && exit 0
+: >"${STAMP}"
+
+[ -r /sys/module/hdmi/parameters/frl_rate ] || exit 0
+frl_rate=$(cat /sys/module/hdmi/parameters/frl_rate 2>/dev/null || echo "")
+[ "${frl_rate}" = "0" ] || exit 0
+
+[ -r /sys/class/drm/card0-DP-1/status ] || exit 0
+[ "$(cat /sys/class/drm/card0-DP-1/status 2>/dev/null)" = "connected" ] || exit 0
+
+status=$(cat /sys/module/hdmi/parameters/recovery_status 2>/dev/null || echo "")
+case "${status}" in
+  *actual=3840x2160@60* | *actual=3840x2160@59*)
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+
+conn_id=$(kmsprint -l 2>/dev/null | sed -n 's/^Connector [0-9]* (\([0-9]*\)) DP-1 (connected).*/\1/p' | head -n 1)
+crtc_id=$(kmsprint -l 2>/dev/null | sed -n 's/^Crtc 0 (\([0-9]*\)).*/\1/p' | head -n 1)
+[ -n "${conn_id}" ] || conn_id=86
+[ -n "${crtc_id}" ] || crtc_id=78
+
+(sleep 2) | modetest -M amdgpu -s "${conn_id}@${crtc_id}:1920x1080-60" >/dev/null 2>&1 || true
+sleep 1
+exit 0

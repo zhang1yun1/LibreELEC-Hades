@@ -1,0 +1,39 @@
+From 670d1cfdd0f56a523c7b883322a7783f00743e31 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Sun, 6 Dec 2026 12:42:33 +0800
+Subject: [PATCH] drm/amd/display: program 8-channel SADs for PS5 DCN audio
+
+---
+ .../drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c  | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c b/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c
+index fb81c4b27..c220fa10b 100644
+--- a/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c
++++ b/drivers/gpu/drm/amd/display/dc/dio/dcn10/dcn10_stream_encoder.c
+@@ -1252,6 +1252,7 @@ static void enc1_se_audio_setup(
+ 	struct dcn10_stream_encoder *enc1 = DCN10STRENC_FROM_STRENC(enc);
+ 
+ 	uint32_t channels = 0;
++	uint32_t i;
+ 
+ 	ASSERT(audio_info);
+ 	if (audio_info == NULL)
+@@ -1259,6 +1260,14 @@ static void enc1_se_audio_setup(
+ 		return;
+ 
+ 	channels = speakers_to_channels(audio_info->flags.speaker_flags).all;
++	for (i = 0; i < audio_info->mode_count && i < DC_MAX_AUDIO_DESC_COUNT; i++) {
++		if (audio_info->modes[i].channel_count >= 8) {
++			channels = 0xff;
++			break;
++		} else if (audio_info->modes[i].channel_count >= 6) {
++			channels |= 0x3f;
++		}
++	}
+ 
+ 	/* setup the audio stream source select (audio -> dig mapping) */
+ 	REG_SET(AFMT_AUDIO_SRC_CONTROL, 0, AFMT_AUDIO_SRC_SELECT, az_inst);
+-- 
+2.47.3
+

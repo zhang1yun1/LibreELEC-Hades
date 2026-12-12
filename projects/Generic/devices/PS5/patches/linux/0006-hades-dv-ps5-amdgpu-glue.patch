@@ -1,0 +1,259 @@
+From 7219e4de495876d771b94857f6e6efd18ea59b92 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Sun, 6 Dec 2026 12:45:13 +0800
+Subject: [PATCH] drm/amd/display: wire Hades Dolby Vision dual-mode tunnel for PS5 FLAVA3
+
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c | 59 ++++++++++++++++---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 45 +++++++++++++-
+ .../display/amdgpu_dm/amdgpu_dm_connector.h   |  1 +
+ .../display/amdgpu_dm/amdgpu_dm_dvbridge.h    |  1 +
+ .../amdgpu_dm/amdgpu_dm_dvbridge_refused.c    |  2 +-
+ 5 files changed, 98 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 993c87a4e..c7056a7ee 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -3876,6 +3876,10 @@ static void dm_arm_vblank_event_pre_programming(struct amdgpu_crtc *acrtc,
+ 		drm_crtc_vblank_get(&acrtc->base);
+ }
+ 
++#ifdef CONFIG_X86_PS5
++static void dm_ps5_set_dv_config(const struct dc_stream_state *stream);
++#endif
++
+ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 				    struct drm_device *dev,
+ 				    struct amdgpu_display_manager *dm,
+@@ -4180,6 +4184,13 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
+ 			bundle->stream_update.vsp_infopacket = &acrtc_state->stream->vsp_infopacket;
+ 			/* explicit, not a side effect of the planes being enabled again */
+ 			bundle->stream_update.dither_option = &acrtc_state->stream->dither_option;
++#ifdef CONFIG_X86_PS5
++			if (acrtc_state->stream && acrtc_state->stream->link &&
++			    acrtc_state->stream->link->ep_type == DISPLAY_ENDPOINT_PHY &&
++			    !acrtc_state->stream->link->ps5_usbc &&
++			    dc_is_dp_signal(acrtc_state->stream->signal))
++				dm_ps5_set_dv_config(acrtc_state->stream);
++#endif
+ 		}
+ 
+ 		/*
+@@ -5192,6 +5203,25 @@ static bool dm_ps5_rgb_limited(const struct dc_stream_state *stream)
+ 		stream->output_color_space == COLOR_SPACE_2020_RGB_LIMITEDRANGE);
+ }
+ 
++static void dm_ps5_set_dv_config(const struct dc_stream_state *stream)
++{
++	const struct dc_info_packet *vsp = &stream->vsp_infopacket;
++	u8 frame[3 + sizeof(vsp->sb)];
++	size_t len;
++
++	if (!amdgpu_dm_dvbridge_stream_active(stream) || !vsp->valid) {
++		sceHdmiSetDolbyVsif(NULL, 0);
++		return;
++	}
++	frame[0] = vsp->hb0;
++	frame[1] = vsp->hb1;
++	frame[2] = vsp->hb2;
++	/* sb holds the checksum and then the payload */
++	len = min_t(size_t, 4 + vsp->hb2, sizeof(frame));
++	memcpy(&frame[3], vsp->sb, len - 3);
++	sceHdmiSetDolbyVsif(frame, len);
++}
++
+ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
+ 			      const struct drm_connector_state *state, bool source_vrr,
+ 			      unsigned int generation,
+@@ -5202,7 +5232,8 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
+ 	int channels = 0, i, ret;
+ 
+ 	dm_ps5_mode_from_timing(&stream->timing, &mode);
+-	ps5_hdmi_allm_request(state && state->content_type == DRM_MODE_CONTENT_TYPE_GAME);
++	ps5_hdmi_allm_request(state && state->content_type == DRM_MODE_CONTENT_TYPE_GAME &&
++			     !amdgpu_dm_dvbridge_stream_active(stream));
+ 
+ 	for (i = 0; i < stream->audio_info.mode_count; i++) {
+ 		if (stream->audio_info.modes[i].channel_count > channels)
+@@ -5213,9 +5244,14 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
+ 	if (channels == 0)
+ 		channels = 2;
+ 
+-	frl = isHdmiFrlTiming(&mode) ||
+-		(state && to_dm_connector_state(state)->ps5_hdmi_plan_valid &&
+-		 to_dm_connector_state(state)->ps5_hdmi_plan.frl);
++	frl = (isHdmiFrlTiming(&mode) ||
++	       (state && to_dm_connector_state(state)->ps5_hdmi_plan_valid &&
++		to_dm_connector_state(state)->ps5_hdmi_plan.frl)) &&
++	      (!amdgpu_dm_dvbridge_stream_active(stream) ||
++	       (state && to_dm_connector_state(state)->ps5_hdmi_plan_valid &&
++		to_dm_connector_state(state)->ps5_hdmi_plan.config.format == PS5_HDMI_RGB &&
++		to_dm_connector_state(state)->ps5_hdmi_plan.config.bpc == 8 &&
++		!to_dm_connector_state(state)->ps5_hdmi_plan.config.limited));
+ 	if (frl) {
+ 		const struct dm_connector_state *dm_state;
+ 		const struct ps5_hdmi_plan *plan;
+@@ -5245,10 +5281,16 @@ static int dm_ps5_hdmi_enable(struct dc_stream_state *stream,
+ 	} else {
+ 		enum dc_color_depth depth = stream->timing.display_color_depth;
+ 		unsigned int bpc = amdgpu_dm_convert_dc_color_depth_into_bpc(depth);
+-		bool yuv422 = stream->timing.pixel_encoding == PIXEL_ENCODING_YCBCR422;
+-
+-		ret = sceHdmiSetVideoConfigResult(&mode, bpc, yuv422, source_vrr,
+-						  generation, result);
++		u8 format = stream->timing.pixel_encoding == PIXEL_ENCODING_YCBCR420 ? PS5_HDMI_420 :
++			    stream->timing.pixel_encoding == PIXEL_ENCODING_YCBCR422 ? PS5_HDMI_422 :
++			    stream->timing.pixel_encoding == PIXEL_ENCODING_YCBCR444 ? PS5_HDMI_444 :
++			    PS5_HDMI_RGB;
++		bool bt2020 = state &&
++			      (state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB ||
++			       state->colorspace == DRM_MODE_COLORIMETRY_BT2020_YCC);
++
++		ret = sceHdmiSetVideoConfigFmtResult(&mode, bpc, format, bt2020,
++						     source_vrr, generation, result);
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -5392,6 +5434,7 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 					drm_atomic_get_new_connector_state(state, connector);
+ 				dm_ps5_set_hdr_config(new_con_state);
+ 			}
++			dm_ps5_set_dv_config(dm_new_crtc_state->stream);
+ 
+ 			/* No audio after a hotplug until it's set up again. */
+ 			if (time_before(jiffies, dm->ps5_hdmi_resetup_until) &&
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 12c8526e3..0f7782043 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -314,9 +314,29 @@ int amdgpu_dm_dual_mode_of(int connector_type, bool mst, enum signal_type sink_s
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_dual_mode_of);
+ 
++bool amdgpu_dm_ps5_dv_connector(const struct amdgpu_dm_connector *aconnector)
++{
++#ifdef CONFIG_X86_PS5
++	return aconnector &&
++	       aconnector->base.connector_type == DRM_MODE_CONNECTOR_DisplayPort &&
++	       !aconnector->mst_root &&
++	       isHdmiDvSupported() &&
++	       aconnector->dc_sink &&
++	       aconnector->dc_link &&
++	       aconnector->dc_link->ep_type == DISPLAY_ENDPOINT_PHY &&
++	       !aconnector->dc_link->ps5_usbc;
++#else
++	return false;
++#endif
++}
++
+ /* Hades: the same, for a connector as its display was last looked at (its dc_sink) */
+ int amdgpu_dm_connector_dual_mode(const struct amdgpu_dm_connector *aconnector)
+ {
++	if (amdgpu_dm_ps5_dv_connector(aconnector) &&
++	    aconnector->base.display_info.has_hdmi_infoframe)
++		return AMDGPU_DVBRIDGE_DUAL_MODE_HDMI;
++
+ 	return amdgpu_dm_dual_mode_of(aconnector->base.connector_type,
+ 				      aconnector->mst_root || aconnector->mst_mgr.mst_state,
+ 				      aconnector->dc_sink ? aconnector->dc_sink->sink_signal :
+@@ -1273,6 +1293,12 @@ STATIC_IFN_KUNIT void amdgpu_dm_update_dual_mode(struct amdgpu_dm_connector *aco
+ 	aconnector->dvbridge_dual_mode_logged = mode;
+ 	if (mode == AMDGPU_DVBRIDGE_DUAL_MODE_NONE)
+ 		return;
++	if (amdgpu_dm_ps5_dv_connector(aconnector)) {
++		drm_info(connector->dev,
++			 "[CONNECTOR:%d:%s] PS5 HDMI bridge: Dolby Vision tunnel available\n",
++			 connector->base.id, connector->name);
++		return;
++	}
+ 	drm_info(connector->dev,
+ 		 "[CONNECTOR:%d:%s] passive DisplayPort dual-mode adaptor: %s, TMDS clock up to %u kHz, to %s display%s\n",
+ 		 connector->base.id, connector->name, amdgpu_dm_dual_mode_name(aconnector->dc_link),
+@@ -1410,6 +1436,7 @@ STATIC_IFN_KUNIT void fill_stream_properties_from_drm_display_mode(
+ #ifdef CONFIG_X86_PS5
+ 	dm_ps5_set_hdr_timing(timing_out, mode_in, connector_state);
+ 	if (dm_ps5_is_hdmi_connector(connector_state->connector) &&
++	    (!connector_state || !to_dm_connector_state(connector_state)->dvbridge_dv_standard) &&
+ 	    (isHdmiFrlTiming(mode_in) || drm_match_cea_mode(mode_in) == 97)) {
+ 		const struct dm_connector_state *dm_state = to_dm_connector_state(connector_state);
+ 		struct ps5_hdmi_plan probe;
+@@ -1995,6 +2022,19 @@ bool amdgpu_dm_dvbridge_stream_active(const struct dc_stream_state *stream)
+  * amdgpu_dm_dvbridge_fill_stream() made without the Dolby VSIF. Its HDR static metadata packet is
+  * what tells the sink HDR: such a stream has one, and no other tunnel has.
+  */
++bool amdgpu_dm_dvbridge_stream_signal_ok(const struct dc_stream_state *stream)
++{
++	if (stream->signal == SIGNAL_TYPE_HDMI_TYPE_A)
++		return true;
++#ifdef CONFIG_X86_PS5
++	if (isHdmiDvSupported() && dc_is_dp_signal(stream->signal) &&
++	    stream->link && stream->link->ep_type == DISPLAY_ENDPOINT_PHY &&
++	    !stream->link->ps5_usbc)
++		return true;
++#endif
++	return false;
++}
++
+ bool amdgpu_dm_dvbridge_stream_hdr10t(const struct dc_stream_state *stream)
+ {
+ 	return stream && stream->byte_tunnel && !amdgpu_dm_dvbridge_stream_dolby(stream);
+@@ -2347,7 +2387,7 @@ int amdgpu_dm_dvbridge_check_scanout(struct drm_atomic_commit *state,
+ 	h = stream->timing.v_addressable;
+ 
+ 	/* RGB 8 bpc full range over TMDS, truncated, without output colour processing. */
+-	if (stream->signal != SIGNAL_TYPE_HDMI_TYPE_A ||
++	if (!amdgpu_dm_dvbridge_stream_signal_ok(stream) ||
+ 	    stream->timing.pixel_encoding != PIXEL_ENCODING_RGB ||
+ 	    stream->timing.display_color_depth != COLOR_DEPTH_888 ||
+ 	    stream->timing.flags.INTERLACE || stream->timing.flags.DSC ||
+@@ -3223,6 +3263,9 @@ static bool amdgpu_dm_dvbridge_reviewed(const struct amdgpu_device *adev)
+ 	case DCN_VERSION_1_0:
+ 	case DCN_VERSION_1_01:
+ 	case DCN_VERSION_2_0:
++#ifdef CONFIG_X86_PS5
++	case DCN_VERSION_2_01:
++#endif
+ 	case DCN_VERSION_2_1:
+ 	case DCN_VERSION_4_01:
+ 	/* Hades: with their read back (amdgpu_dm_dvbridge_log_dcn42()) */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
+index b074cb3b0..aa1a8acad 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
+@@ -139,6 +139,7 @@ enum display_dongle_type;
+ int amdgpu_dm_dual_mode_of(int connector_type, bool mst, enum signal_type sink_signal,
+ 			   enum display_dongle_type dongle_type);
+ int amdgpu_dm_connector_dual_mode(const struct amdgpu_dm_connector *aconnector);
++bool amdgpu_dm_ps5_dv_connector(const struct amdgpu_dm_connector *aconnector);
+ 
+ enum dc_color_space
+ amdgpu_dm_get_output_color_space(const struct dc_crtc_timing *dc_crtc_timing,
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h
+index 602fe1edb..5c1d92c59 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge.h
+@@ -17,6 +17,7 @@ struct dc_stream_state;
+ 
+ /* The stream carries the Dolby Vision tunnel (its vendor slot holds the Dolby VSIF). */
+ bool amdgpu_dm_dvbridge_stream_active(const struct dc_stream_state *stream);
++bool amdgpu_dm_dvbridge_stream_signal_ok(const struct dc_stream_state *stream);
+ /* Hades: ... HDR over it, which has no Dolby VSIF and has the HDR static metadata packet */
+ bool amdgpu_dm_dvbridge_stream_hdr10t(const struct dc_stream_state *stream);
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+index 28b060412..68e6bf8d3 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+@@ -399,7 +399,7 @@ static u64 dvbridge_why_scanout(struct drm_atomic_commit *state, struct drm_crtc
+ 		   stream->signal == SIGNAL_TYPE_DVI_DUAL_LINK) {
+ 		bits |= REFUSED(SINK);
+ 		len += scnprintf(buf + len, size - len, "%sthe stream is DVI", len ? "; " : "");
+-	} else if (stream->signal != SIGNAL_TYPE_HDMI_TYPE_A) {
++	} else if (!amdgpu_dm_dvbridge_stream_signal_ok(stream)) {
+ 		bits |= REFUSED(CONVERTER);
+ 		len += scnprintf(buf + len, size - len, "%sstream signal %#x", len ? "; " : "",
+ 				 stream->signal);
+-- 
+2.47.3
+

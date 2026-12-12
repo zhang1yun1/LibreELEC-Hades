@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Tue, 8 Dec 2026 22:45:00 +0800
+Subject: [PATCH] windowing/gbm: do not treat PS5 active HDMI 2.1 bridge as a
+ passive DP++ adaptor
+
+PS5 DP-1 sits behind an active HDMI 2.1 bridge (FLAVA3), not a passive DP++
+dongle. Lowering SDR GUI max bpc from 12-bit FRL to 8-bit FRL at startup
+triggers a black screen on Xiaomi Mi TV and enables amdgpu 8-bit spatial
+dither. Keep SDR at driver maximum (matching Hades F1.0); DVBridge still
+switches to 8-bit RGB for TV-led Dolby Vision.
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 10 ----------
+ 1 file changed, 10 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 1111111..2222222 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -7384,16 +7384,6 @@ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
+     m_linkDepth.managed = true;
+     m_linkDepth.sdrAt8 = true;
+   }
+-  else if (driver == "amdgpu" && type == "DP" && limits->first <= 8 &&
+-           connector.SupportsProperty(DV_DUAL_MODE::PROPERTY))
+-  {
+-    // Hades: amdgpu on a DisplayPort connector: SDR of 8 bits at 8 bits while a passive dual-mode
+-    // adaptor is behind it (LinkDepth.h, issue 26), read again with each request (QueueLinkDepth())
+-    m_linkDepth.managed = true;
+-    m_linkAmdgpuDualMode = true;
+-    m_linkDepth.sdrAt8 =
+-        PassiveAdaptorSdrAt8(true, connector.ReadPropertyValue(DV_DUAL_MODE::PROPERTY));
+-  }
+   m_linkDepth.maximum = limits->second;
+   // (the drivers that give a connector the top of its range of "max bpc" and keep it there: what a
+   // program that had the output before Kodi left lower is put back with the first commit, as
+-- 
+2.47.3

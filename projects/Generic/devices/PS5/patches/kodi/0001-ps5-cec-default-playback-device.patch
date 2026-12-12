@@ -1,0 +1,26 @@
+From 3f77306eac6c31ac260fb85bd71d008555892e6f Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Sun, 6 Dec 2026 16:06:53 +0800
+Subject: [PATCH] peripherals: default CEC adapter device_type to Playback
+ Device on PS5
+
+---
+ system/peripherals.xml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/system/peripherals.xml b/system/peripherals.xml
+index dd38eef..8e774e0 100644
+--- a/system/peripherals.xml
++++ b/system/peripherals.xml
+@@ -35,7 +35,7 @@
+     <setting key="double_tap_timeout_ms" type="int" min="0" max="1000" step="50" value="0" label="36054" order="17" />
+     <setting key="button_repeat_rate_ms" type="int" min="0" max="250" step="10" value="0" label="36048" order="18" />
+     <setting key="button_release_delay_ms" type="int" min="0" max="500" step="50" value="0" label="36049" order="19" />
+-    <setting key="device_type" type="enum" value="36051" label="36013" lvalues="36051|36052|36053" order="20" />
++    <setting key="device_type" type="enum" value="36052" label="36013" lvalues="36051|36052|36053" order="20" />
+     <setting key="appearance" type="addon" addontype="kodi.game.controller" value="game.controller.cec.adapter" configurable="0"/>
+   </peripheral>
+ 
+-- 
+2.47.3
+

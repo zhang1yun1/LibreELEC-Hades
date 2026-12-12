@@ -1,0 +1,32 @@
+From 55724c1515a56f8c744d2682de2cf66a46e7310d Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Sun, 6 Dec 2026 12:42:33 +0800
+Subject: [PATCH] media: cec: guard PS5 FLAVA3 CEC against invalid initiator frames
+
+---
+ drivers/ps5/ps5-cec.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/ps5/ps5-cec.c b/drivers/ps5/ps5-cec.c
+index 79d4f8e51..f408b813b 100755
+--- a/drivers/ps5/ps5-cec.c
++++ b/drivers/ps5/ps5-cec.c
+@@ -719,9 +719,13 @@ static int ps5_cec_adap_transmit(struct cec_adapter *adap, u8 attempts,
+ 	steer = msg->len == 1 && cec_msg_initiator(msg) == dest &&
+ 		la < CEC_LOG_ADDR_UNREGISTERED;
+ 
+-	/* A frame from Unregistered stalls the bridge until the next hotplug */
++	/*
++	 * Any non-poll frame whose initiator does not match the bridge's own
++	 * logical address (including Unregistered) stalls the bridge until
++	 * the next hotplug. Rewrite to bridge_la when known.
++	 */
+ 	memcpy(frame, msg->msg, msg->len);
+-	if (cec_msg_initiator(msg) == CEC_LOG_ADDR_UNREGISTERED) {
++	if (!steer && cec_msg_initiator(msg) != la) {
+ 		if (la >= CEC_LOG_ADDR_UNREGISTERED)
+ 			return -EINVAL;
+ 		frame[0] = la << 4 | dest;
+-- 
+2.47.3
+

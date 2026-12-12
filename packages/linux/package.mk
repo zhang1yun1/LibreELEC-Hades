@@ -36,6 +36,13 @@ case "${LINUX}" in
     PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="default rockchip"
     ;;
+  ps5)
+    # PS5 SoC/FLAVA3/amdgpu patches and out-of-tree ps5-mwifiex are verified on Linux 7.3.4
+    PKG_VERSION="7.3.4"
+    PKG_SHA256="b11b6df8295e8e991ff040b71aaa4994a8b55caa23b6b092907f195b5840fd1f"
+    PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
+    PKG_SKIP_PATCHES="yes"
+    ;;
   *)
     # Hades: Linux 7.4-rc5, the commit of Linus Torvalds' signed tag v7.4-rc5. kernel.org has no tarball of a
     # release candidate and the snapshots of git.kernel.org came back empty; this archive of the GitHub mirror is,
@@ -70,6 +77,9 @@ fi
 if [ "${TARGET_ARCH}" = "x86_64" ]; then
   PKG_DEPENDS_TARGET+=" elfutils:host pciutils"
   PKG_DEPENDS_UNPACK+=" intel-ucode kernel-firmware"
+  if [ "${DEVICE}" = "PS5" ]; then
+    PKG_DEPENDS_UNPACK+=" ps5-vcn-firmware"
+  fi
 elif [ "${TARGET_ARCH}" = "arm" -a "${DEVICE}" = "iMX6" ]; then
   PKG_DEPENDS_UNPACK+=" firmware-imx"
 fi
@@ -88,6 +98,25 @@ fi
 for pkg in $(get_pkg_variable initramfs PKG_DEPENDS_TARGET); do
   ! listcontains "${PKG_DEPENDS_TARGET}" "${pkg}" && PKG_DEPENDS_TARGET+=" ${pkg}" || true
 done
+
+post_unpack() {
+  if [ "${DEVICE}" = "PS5" ]; then
+    local i
+    for i in ${PROJECT_DIR}/${PROJECT}/devices/${DEVICE}/patches/linux-7.3.4/default/*.patch \
+             ${PROJECT_DIR}/${PROJECT}/devices/${DEVICE}/patches/linux-7.3.4/generic/*.patch \
+             ${PROJECT_DIR}/${PROJECT}/devices/${DEVICE}/patches/linux/*.patch; do
+      if [ -f "${i}" ]; then
+        build_msg "CLR_APPLY_PATCH" "APPLY PATCH (device - ps5-7.3.4)" "${i#${ROOT}/}"
+        if grep -qE '^GIT binary patch$|^rename from|^rename to' "${i}"; then
+          git apply --directory="${PKG_BUILD}" -p1 --verbose --whitespace=nowarn --unsafe-paths <"${i}" >&${VERBOSE_OUT}
+        else
+          patch -d "${PKG_BUILD}" -p1 <"${i}" >&${VERBOSE_OUT}
+        fi
+      fi
+    done
+    post_patch
+  fi
+}
 
 post_patch() {
   # linux was already built and its build dir autoremoved - prepare it again for kernel packages
@@ -130,7 +159,13 @@ pre_make_target() {
   cp ${PKG_KERNEL_CFG_FILE} ${PKG_BUILD}/.config
 
   # set initramfs source
-  ${PKG_BUILD}/scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$(kernel_initramfs_confs) ${BUILD}/initramfs"
+  if [ "${DEVICE}" = "PS5" ]; then
+    # PS5 Phat/Slim ps5-linux-loader copies bzImage into the 15 MiB RAM window at 0x100000;
+    # keep initramfs external in initrd.img (loaded above 4 GiB) so bzImage fits below 15 MiB.
+    ${PKG_BUILD}/scripts/config --set-str CONFIG_INITRAMFS_SOURCE ""
+  else
+    ${PKG_BUILD}/scripts/config --set-str CONFIG_INITRAMFS_SOURCE "$(kernel_initramfs_confs) ${BUILD}/initramfs"
+  fi
 
   # set default hostname based on ${DISTRONAME}
   ${PKG_BUILD}/scripts/config --set-str CONFIG_DEFAULT_HOSTNAME "${DISTRONAME}"
@@ -178,10 +213,15 @@ pre_make_target() {
 
   if [ "${TARGET_ARCH}" = "x86_64" ]; then
     # copy some extra firmware to linux tree
-    mkdir -p ${PKG_BUILD}/external-firmware
-      cp -a $(get_build_dir kernel-firmware)/.copied-firmware/{amdgpu,amd-ucode,i915,radeon,e100,rtl_nic} ${PKG_BUILD}/external-firmware
+    if [ "${DEVICE}" = "PS5" ]; then
+      mkdir -p ${PKG_BUILD}/external-firmware/amdgpu
+        cp -a $(get_build_dir ps5-vcn-firmware)/ps5_vcn.bin ${PKG_BUILD}/external-firmware/amdgpu
+    else
+      mkdir -p ${PKG_BUILD}/external-firmware
+        cp -a $(get_build_dir kernel-firmware)/.copied-firmware/{amdgpu,amd-ucode,i915,radeon,e100,rtl_nic} ${PKG_BUILD}/external-firmware
 
-    cp -a $(get_build_dir intel-ucode)/intel-ucode ${PKG_BUILD}/external-firmware
+      cp -a $(get_build_dir intel-ucode)/intel-ucode ${PKG_BUILD}/external-firmware
+    fi
 
     # Hades: licences of the firmware and the microcode built into the kernel ask for their text to
     # go with it ("in the documentation and/or other materials provided with the distribution").
@@ -212,8 +252,10 @@ pre_make_target() {
       cmp -s $(get_build_dir kernel-firmware)/LICENSES/${licence} ${ROOT}/licenses/LicenseRef-${licence%.txt}.txt ||
         die "linux: licenses/LicenseRef-${licence%.txt}.txt is not ${licence} of $(get_build_dir kernel-firmware)"
     done
-    cmp -s $(get_build_dir intel-ucode)/license ${ROOT}/licenses/LicenseRef-intel-ucode.txt ||
-      die "linux: licenses/LicenseRef-intel-ucode.txt is not the licence of $(get_build_dir intel-ucode)"
+    if [ -d ${PKG_BUILD}/external-firmware/intel-ucode ]; then
+      cmp -s $(get_build_dir intel-ucode)/license ${ROOT}/licenses/LicenseRef-intel-ucode.txt ||
+        die "linux: licenses/LicenseRef-intel-ucode.txt is not the licence of $(get_build_dir intel-ucode)"
+    fi
 
     FW_LIST="$(find ${PKG_BUILD}/external-firmware \( -type f -o -type l \) \( -iname '*.bin' -o -iname '*.fw' -o -path '*/intel-ucode/*' \) | sed 's|.*external-firmware/||' | sort | xargs)"
 
@@ -349,6 +391,12 @@ make_target() {
 makeinstall_target() {
   mkdir -p ${INSTALL}/.image
   cp -p arch/${TARGET_KERNEL_ARCH}/boot/${KERNEL_TARGET} System.map .config Module.symvers ${INSTALL}/.image/
+
+  if [ "${DEVICE}" = "PS5" ]; then
+    kernel_make usr/gen_init_cpio
+    sh usr/gen_initramfs.sh -u squash -g squash $(kernel_initramfs_confs) ${BUILD}/initramfs | \
+      zstd -19 > ${INSTALL}/.image/initrd.img
+  fi
 
   kernel_make INSTALL_MOD_PATH=${INSTALL}/$(get_kernel_overlay_dir) modules_install
   rm -f ${INSTALL}/$(get_kernel_overlay_dir)/lib/modules/*/build

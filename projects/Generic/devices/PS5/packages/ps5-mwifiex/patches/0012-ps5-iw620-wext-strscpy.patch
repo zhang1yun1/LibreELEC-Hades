@@ -1,0 +1,50 @@
+From 092851746dc23cdc46135c7e969ba41eb6df5d9f Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Sun, 6 Dec 2026 18:00:21 +0800
+Subject: [PATCH] mwifiex: replace removed strncpy with strscpy in WEXT
+ handlers
+
+---
+ mlinux/moal_uap_wext.c | 2 +-
+ mlinux/moal_wext.c     | 5 ++---
+ 2 files changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/mlinux/moal_uap_wext.c b/mlinux/moal_uap_wext.c
+index 5646778..5c734f6 100644
+--- a/mlinux/moal_uap_wext.c
++++ b/mlinux/moal_uap_wext.c
+@@ -216,7 +216,7 @@ static int woal_get_name(struct net_device *dev, struct iw_request_info *info,
+ {
+ 	char *cwrq = wrqu->name;
+ 	ENTER();
+-	strncpy(cwrq, "IEEE 802.11-DS", IFNAMSIZ);
++	strscpy(cwrq, "IEEE 802.11-DS", IFNAMSIZ);
+ 	LEAVE();
+ 	return 0;
+ }
+diff --git a/mlinux/moal_wext.c b/mlinux/moal_wext.c
+index 694b719..0c53b0b 100644
+--- a/mlinux/moal_wext.c
++++ b/mlinux/moal_wext.c
+@@ -347,8 +347,7 @@ static int woal_get_nick(struct net_device *dev, struct iw_request_info *info,
+ 	/*
+ 	 * Get the Nick Name saved
+ 	 */
+-	strncpy(extra, (char *)priv->nick_name, 16);
+-	extra[16] = '\0';
++	strscpy(extra, (char *)priv->nick_name, 17);
+ 	/*
+ 	 * If none, we may want to get the one that was set
+ 	 */
+@@ -396,7 +395,7 @@ static int woal_get_name(struct net_device *dev, struct iw_request_info *info,
+ {
+ 	char *cwrq = wrqu->name;
+ 	ENTER();
+-	strncpy(cwrq, "IEEE 802.11-DS", IFNAMSIZ);
++	strscpy(cwrq, "IEEE 802.11-DS", IFNAMSIZ);
+ 	LEAVE();
+ 	return 0;
+ }
+-- 
+2.47.3
+
