@@ -1,0 +1,1301 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_FILE="${KODI_DV_CONFIG:-/etc/libreelec-hades/config.env}"
+SERVICE_NAME="libreelec-hades.service"
+STATE_DIR="/run/libreelec-hades"
+
+# 默认配置（可被 /etc/libreelec-hades/config.env 覆盖）
+INSTALL_DIR="/opt/libreelec-hades"
+STORAGE_DIR="/var/lib/libreelec-hades"
+STORAGE_ROOT=""
+ACTIVE_VARIANT=""
+MEDIA_MOUNTS="/media:/var/media"
+LIBVA_DRIVER_NAME="auto"
+STOP_DISPLAY_MANAGER="auto"
+GH_MIRROR="https://gh-proxy.com"
+GITHUB_REPO="zhang1yun1/LibreELEC-Hades"
+KODI_EXTRA_ARGS=""
+
+load_config() {
+    if [[ -f "${CONFIG_FILE}" ]]; then
+        # shellcheck disable=SC1090
+        source "${CONFIG_FILE}"
+    fi
+}
+
+require_root() {
+    if [[ "$(id -u)" -ne 0 ]]; then
+        echo "[错误] 请使用 root 权限（或 sudo）执行此命令。" >&2
+        exit 1
+    fi
+}
+
+is_dv_kernel_ver() {
+    local kv="$1"
+    [[ -n "$kv" ]] || return 1
+    echo "$kv" | grep -qE -- '-(flhs-|hades-|cb1-)?dv($|[^a-zA-Z0-9])'
+}
+
+dv_runtime_loaded() {
+    [[ -e /sys/module/i915/parameters/enable_dv_lab || -e /sys/module/i915/parameters/dv_lab || -e /sys/module/amdgpu/parameters/dv_standard ]]
+}
+
+apply_gh_mirror() {
+    local raw_url="$1"
+    local mirror="${FNOS_GH_MIRROR:-${GH_MIRROR:-https://gh-proxy.com}}"
+    case "$mirror" in
+        ""|direct|DIRECT|none|NONE|off|OFF|false|FALSE)
+            mirror=""
+            ;;
+    esac
+    if [[ -n "$mirror" ]]; then
+        mirror="${mirror%/}"
+        case "$raw_url" in
+            https://github.com/*|https://raw.githubusercontent.com/*)
+                printf '%s/%s\n' "$mirror" "$raw_url"
+                return 0
+                ;;
+        esac
+    fi
+    printf '%s\n' "$raw_url"
+}
+
+download_file() {
+    local url="$1"
+    local dest="$2"
+    mkdir -p "$(dirname "$dest")"
+    rm -f "${dest}.part"
+    if command -v curl >/dev/null 2>&1; then
+        if curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "${dest}.part" "$url" && [[ -s "${dest}.part" ]]; then
+            mv -f "${dest}.part" "$dest"
+            return 0
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if wget -T 25 -q -O "${dest}.part" "$url" && [[ -s "${dest}.part" ]]; then
+            mv -f "${dest}.part" "$dest"
+            return 0
+        fi
+    else
+        echo "[错误] 宿主机缺少 curl 或 wget，无法在线下载。" >&2
+        return 1
+    fi
+    rm -f "${dest}.part"
+    return 1
+}
+
+download_with_fallback() {
+    local raw_url="$1"
+    local dest="$2"
+    local primary
+    primary="$(apply_gh_mirror "$raw_url")"
+    echo "    -> 尝试下载: ${primary}"
+    if download_file "$primary" "$dest"; then
+        return 0
+    fi
+    if [[ "$primary" != "$raw_url" ]]; then
+        echo "    -> 加速源失败，回退直连: ${raw_url}"
+        if download_file "$raw_url" "$dest"; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+verify_sha256() {
+    local file="$1"
+    local expected="${2,,}"
+    local actual
+    [[ -f "$file" ]] || return 1
+    if [[ -z "$expected" ]]; then
+        return 0
+    fi
+    actual="$(sha256sum "$file" | awk '{print tolower($1)}')"
+    if [[ "$actual" != "$expected" ]]; then
+        echo "[错误] SHA256 校验失败: $(basename "$file")" >&2
+        echo "       期望: $expected" >&2
+        echo "       实际: $actual" >&2
+        return 1
+    fi
+    echo "    [OK] SHA256 校验通过: $(basename "$file")"
+}
+
+save_config_var() {
+    local key="$1"
+    local val="$2"
+    mkdir -p "$(dirname "${CONFIG_FILE}")"
+    if [[ ! -f "${CONFIG_FILE}" ]]; then
+        cat > "${CONFIG_FILE}" << EOF
+INSTALL_DIR="${INSTALL_DIR}"
+STORAGE_DIR="${STORAGE_DIR}"
+MEDIA_MOUNTS="${MEDIA_MOUNTS}"
+LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME}"
+STOP_DISPLAY_MANAGER="${STOP_DISPLAY_MANAGER}"
+GH_MIRROR="${GH_MIRROR}"
+GITHUB_REPO="${GITHUB_REPO}"
+KODI_EXTRA_ARGS="${KODI_EXTRA_ARGS}"
+EOF
+    fi
+    python3 - "${CONFIG_FILE}" "$key" "$val" << 'PY'
+import sys
+cfg_path, key, val = sys.argv[1:4]
+lines = []
+found = False
+with open(cfg_path, "r", encoding="utf-8") as f:
+    for line in f:
+        if line.startswith(f"{key}="):
+            lines.append(f'{key}="{val}"\n')
+            found = True
+        else:
+            lines.append(line)
+if not found:
+    lines.append(f'{key}="{val}"\n')
+with open(cfg_path, "w", encoding="utf-8") as f:
+    f.writelines(lines)
+PY
+}
+
+stop_conflicting_display_units() {
+    mkdir -p "${STATE_DIR}"
+    : > "${STATE_DIR}/stopped-units"
+    if [[ "${STOP_DISPLAY_MANAGER}" == "no" ]]; then
+        return 0
+    fi
+    local unit
+    for unit in gdm.service gdm3.service lightdm.service sddm.service lxdm.service getty@tty1.service; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+            echo "[kodi-dv] 暂停冲突显示/终端服务: ${unit}"
+            if systemctl stop "$unit" 2>/dev/null; then
+                echo "$unit" >> "${STATE_DIR}/stopped-units"
+            fi
+        fi
+    done
+}
+
+cmd_post_stop() {
+    require_root
+    load_config
+    if [[ -f "${STATE_DIR}/stopped-units" ]]; then
+        local sys_state=""
+        sys_state="$(systemctl is-system-running 2>/dev/null || true)"
+        if [[ "$sys_state" != "stopping" ]]; then
+            local unit
+            while IFS= read -r unit; do
+                [[ -n "$unit" ]] || continue
+                systemctl start "$unit" 2>/dev/null || true
+            done < "${STATE_DIR}/stopped-units"
+        fi
+        rm -f "${STATE_DIR}/stopped-units"
+    fi
+}
+
+cmd_run() {
+    require_root
+    load_config
+
+    local squashfs="${INSTALL_DIR}/SYSTEM.squashfs"
+    if [[ -n "${ACTIVE_VARIANT:-}" && -f "${INSTALL_DIR}/variants/${ACTIVE_VARIANT}/SYSTEM.squashfs" ]]; then
+        squashfs="${INSTALL_DIR}/variants/${ACTIVE_VARIANT}/SYSTEM.squashfs"
+    fi
+    if [[ ! -f "$squashfs" ]]; then
+        echo "[错误] 未找到用户态镜像: ${squashfs}" >&2
+        echo "       请重新运行 install-libreelec.sh 或执行 kodi-dv update。" >&2
+        exit 1
+    fi
+
+    mkdir -p "${STORAGE_DIR}" "${STATE_DIR}" /var/cache/libreelec-hades/overlay
+    modprobe squashfs overlay loop 2>/dev/null || true
+
+    stop_conflicting_display_units
+
+    local unshare_args=(--mount --uts --ipc --pid --fork)
+    if unshare --help 2>&1 | grep -q -- '--kill-child'; then
+        unshare_args+=(--kill-child=TERM)
+    fi
+
+    export INSTALL_DIR STORAGE_DIR MEDIA_MOUNTS LIBVA_DRIVER_NAME KODI_EXTRA_ARGS
+    export ACTIVE_SQUASHFS="${squashfs}"
+    exec unshare "${unshare_args[@]}" /bin/bash -euo pipefail -c '
+        mount --make-rprivate /
+
+        NS_DIR="/run/libreelec-hades/ns"
+        mkdir -p "$NS_DIR"
+        mount -t tmpfs -o mode=0755 tmpfs "$NS_DIR"
+
+        LOWER="$NS_DIR/lower"
+        UPPER="$NS_DIR/upper"
+        WORK="$NS_DIR/work"
+        MERGED="$NS_DIR/merged"
+        mkdir -p "$LOWER" "$UPPER" "$WORK" "$MERGED"
+
+        mount -t squashfs -o loop,ro "${ACTIVE_SQUASHFS}" "$LOWER"
+
+        if ! mount -t overlay overlay -o "lowerdir=$LOWER,upperdir=$UPPER,workdir=$WORK" "$MERGED" 2>/dev/null; then
+            UPPER="/var/cache/libreelec-hades/overlay/upper"
+            WORK="/var/cache/libreelec-hades/overlay/work"
+            rm -rf "$UPPER" "$WORK"
+            mkdir -p "$UPPER" "$WORK"
+            mount -t overlay overlay -o "lowerdir=$LOWER,upperdir=$UPPER,workdir=$WORK" "$MERGED"
+        fi
+
+        # 动态注入原生隔离启动脚本、systemctl 垫片与 LibreELEC 设置修复（兼容原版未修改 SYSTEM）
+        if [[ -f "${INSTALL_DIR}/shims/start-kodi.sh" ]]; then
+            install -m 0755 "${INSTALL_DIR}/shims/start-kodi.sh" "$MERGED/usr/bin/start-kodi.sh"
+        fi
+        if [[ -f "${INSTALL_DIR}/shims/systemctl-shim" ]] && [[ -e "$MERGED/usr/bin/systemctl" ]]; then
+            if ! grep -q "# kodi-dv-systemctl-shim" "$MERGED/usr/bin/systemctl" 2>/dev/null; then
+                if [[ ! -e "$MERGED/usr/bin/systemctl.real" ]]; then
+                    mv "$MERGED/usr/bin/systemctl" "$MERGED/usr/bin/systemctl.real"
+                fi
+                install -m 0755 "${INSTALL_DIR}/shims/systemctl-shim" "$MERGED/usr/bin/systemctl"
+            fi
+        fi
+        SETTINGS_PY="$MERGED/usr/share/kodi/addons/service.libreelec.settings/default.py"
+        if [[ -f "$SETTINGS_PY" ]] && command -v python3 >/dev/null 2>&1; then
+            python3 - "$SETTINGS_PY" << '\''PY'\'' || true
+import sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8") as f:
+    src = f.read()
+old = "icon.png\"\x27)"
+new = "icon.png\")\x27"
+if old in src:
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(src.replace(old, new, 1))
+PY
+        fi
+
+        mkdir -p "$MERGED/tmp" "$MERGED/run" "$MERGED/proc" "$MERGED/dev" "$MERGED/sys" "$MERGED/storage"
+        mount -t tmpfs -o mode=1777 tmpfs "$MERGED/tmp"
+        mount -t tmpfs -o mode=0755 tmpfs "$MERGED/run"
+
+        mount --rbind /dev "$MERGED/dev"
+        mount --make-rslave "$MERGED/dev"
+        mount --rbind /sys "$MERGED/sys"
+        mount --make-rslave "$MERGED/sys"
+        if [[ -d /run/udev ]]; then
+            mkdir -p "$MERGED/run/udev"
+            mount --rbind /run/udev "$MERGED/run/udev"
+            mount --make-rslave "$MERGED/run/udev"
+        fi
+
+        mount -t proc proc "$MERGED/proc"
+        mount --rbind "${STORAGE_DIR}" "$MERGED/storage"
+        mount --make-rslave "$MERGED/storage"
+
+        for entry in ${MEDIA_MOUNTS:-}; do
+            [[ "$entry" == *:* ]] || continue
+            host_path="${entry%%:*}"
+            guest_path="${entry#*:}"
+            guest_rel="${guest_path#/}"
+            if [[ -z "$host_path" || -z "$guest_rel" ]]; then
+                continue
+            fi
+            # Inside LibreELEC SYSTEM.squashfs, /media is an absolute symlink to /var/media.
+            # Redirect media/* targets onto var/media/* inside $MERGED so mkdir/mount never
+            # fail on the dangling symlink or follow it out to the host filesystem.
+            case "$guest_rel" in
+                media)   guest_rel="var/media" ;;
+                media/*) guest_rel="var/${guest_rel}" ;;
+            esac
+            if [[ -e "$host_path" ]]; then
+                mkdir -p "$MERGED/$guest_rel"
+                mount --rbind "$host_path" "$MERGED/$guest_rel"
+                mount --make-rslave "$MERGED/$guest_rel"
+            else
+                echo "[kodi-dv] [警告] 跳过不存在的媒体挂载目录: ${host_path}" >&2
+            fi
+        done
+
+        # 将宿主机解析配置与时区副本写入 overlay 上层（避免容器内影响宿主机）
+        rm -f "$MERGED/etc/resolv.conf" "$MERGED/etc/hosts"
+        if [[ -e /etc/resolv.conf ]]; then
+            cat /etc/resolv.conf > "$MERGED/etc/resolv.conf" || true
+        fi
+        if [[ -e /etc/hosts ]]; then
+            cat /etc/hosts > "$MERGED/etc/hosts" || true
+        fi
+        if [[ -e /etc/localtime ]]; then
+            rm -f "$MERGED/etc/localtime"
+            cp -L /etc/localtime "$MERGED/etc/localtime" 2>/dev/null || true
+        fi
+
+        # shellcheck disable=SC2086
+        exec chroot "$MERGED" /usr/bin/env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME=/storage \
+            KODI_HOME=/usr/share/kodi \
+            KODI_TEMP=/storage/.kodi/temp \
+            LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-auto}" \
+            /usr/bin/start-kodi.sh ${KODI_EXTRA_ARGS:-}
+    '
+}
+
+fetch_manifest() {
+    local dest="$1"
+    local repo="${GITHUB_REPO:-zhang1yun1/LibreELEC-Hades}"
+    local raw_url="https://github.com/${repo}/releases/download/native-hades-dv/native-manifest.env"
+    download_with_fallback "$raw_url" "$dest"
+}
+
+detect_saved_orig_kernel() {
+    if [[ -f /etc/kodi-dv-original-kernel ]]; then
+        local cand
+        cand="$(tr -d ' \n\r\t' < /etc/kodi-dv-original-kernel 2>/dev/null || true)"
+        if [[ -n "$cand" && -f "/boot/vmlinuz-${cand}" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    fi
+    ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's|^/boot/vmlinuz-||' | grep -vE -- '-(flhs-|hades-|cb1-)?dv($|[^a-zA-Z0-9])' | sort -V | tail -n 1 || true
+}
+
+detect_target_fnos_kernel() {
+    local running cand trim_cand
+    running="$(uname -r)"
+    if ! is_dv_kernel_ver "$running" && [[ -f "/boot/vmlinuz-${running}" && -d "/lib/modules/${running}" ]]; then
+        printf '%s\n' "$running"
+        return 0
+    fi
+    if [[ -f /etc/kodi-dv-original-kernel ]]; then
+        cand="$(tr -d ' \n\r\t' < /etc/kodi-dv-original-kernel 2>/dev/null || true)"
+        if [[ -n "$cand" && -f "/boot/vmlinuz-${cand}" && -d "/lib/modules/${cand}" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    fi
+    trim_cand="$(ls -1 /boot/vmlinuz-*-trim* 2>/dev/null | sed 's|^/boot/vmlinuz-||' | grep -vE -- '-(flhs-|hades-|cb1-)?dv($|[^a-zA-Z0-9])' | sort -V | tail -n 1 || true)"
+    if [[ -n "$trim_cand" && -d "/lib/modules/${trim_cand}" ]]; then
+        printf '%s\n' "$trim_cand"
+        return 0
+    fi
+    detect_saved_orig_kernel
+}
+
+variant_kernel_repo() {
+    case "${1:-flhs}" in
+        cb1)       echo "zhang1yun1/libreelec-x86-DV" ;;
+        hades|flhs|*) echo "${GITHUB_REPO:-zhang1yun1/LibreELEC-Hades}" ;;
+    esac
+}
+
+detect_variant_kernel() {
+    local variant="$1"
+    local vfile="${INSTALL_DIR}/variants/${variant}/KERNEL_VER"
+    if [[ -f "$vfile" ]]; then
+        local recorded
+        recorded="$(tr -d ' \n\r\t' < "$vfile" 2>/dev/null || true)"
+        if [[ -n "$recorded" && -f "/boot/vmlinuz-${recorded}" ]]; then
+            printf '%s\n' "$recorded"
+            return 0
+        fi
+    fi
+    local all_k
+    all_k="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's|^/boot/vmlinuz-||' | sort -V || true)"
+    case "$variant" in
+        hades)
+            echo "$all_k" | grep -E -- '-hades-dv($|[^a-zA-Z0-9])' | tail -n 1 || true
+            ;;
+        cb1)
+            local hit
+            hit="$(echo "$all_k" | grep -E -- '-cb1-dv($|[^a-zA-Z0-9])' | tail -n 1 || true)"
+            [[ -z "$hit" ]] && hit="$(echo "$all_k" | grep -E -- '^7\.2\.[0-9]+-dv$' | tail -n 1 || true)"
+            echo "$hit"
+            ;;
+        flhs|*)
+            local hit
+            hit="$(echo "$all_k" | grep -E -- '-flhs-dv($|[^a-zA-Z0-9])' | tail -n 1 || true)"
+            [[ -z "$hit" ]] && hit="$(echo "$all_k" | grep -E -- '-dv$' | grep -vE -- '-(hades|cb1)-dv$|^7\.2\.' | tail -n 1 || true)"
+            echo "$hit"
+            ;;
+    esac
+}
+
+grub_set_kernel_entry() {
+    local kernel_ver="$1"
+    local boot_mode="${2:-full}" # full | once
+    [[ -f /etc/default/grub ]] || return 0
+
+    sed -i 's/^GRUB_TIMEOUT=0/GRUB_TIMEOUT=5/' /etc/default/grub 2>/dev/null || true
+    sed -i 's/^GRUB_TIMEOUT_STYLE=hidden/GRUB_TIMEOUT_STYLE=menu/' /etc/default/grub 2>/dev/null || true
+    if command -v grub-set-default >/dev/null 2>&1; then
+        sed -i 's|^GRUB_DEFAULT=.*|GRUB_DEFAULT=saved|' /etc/default/grub
+    fi
+    command -v update-grub >/dev/null 2>&1 && update-grub
+
+    local submenu_id entry_id
+    submenu_id="$(grep 'gnulinux-advanced-' /boot/grub/grub.cfg 2>/dev/null | head -n 1 | sed -n "s/.*'\(gnulinux-advanced-[^']*\)'.*/\1/p" || true)"
+    entry_id="$(grep "gnulinux-${kernel_ver}-advanced-" /boot/grub/grub.cfg 2>/dev/null | head -n 1 | sed -n "s/.*'\(gnulinux-${kernel_ver}-advanced-[^']*\)'.*/\1/p" || true)"
+
+    if [[ -n "$submenu_id" && -n "$entry_id" ]]; then
+        if [[ "$boot_mode" == "once" ]] && command -v grub-reboot >/dev/null 2>&1; then
+            grub-reboot "${submenu_id}>${entry_id}"
+        else
+            grub-set-default "${submenu_id}>${entry_id}"
+            if command -v grub-editenv >/dev/null 2>&1 && [[ -f /boot/grub/grubenv ]]; then
+                grub-editenv /boot/grub/grubenv unset next_entry 2>/dev/null || true
+            fi
+        fi
+        return 0
+    fi
+    return 1
+}
+
+fetch_variant_kernel_debs() {
+    local variant="$1"
+    local out_dir="$2"
+    local repo rel_prefix json tag img_name img_url hdr_name hdr_url
+    repo="$(variant_kernel_repo "$variant")"
+
+    case "$variant" in
+        flhs)
+            # flhs 优先使用 native-manifest.env，回退 GitHub API
+            if fetch_manifest "${out_dir}/native-manifest.env" 2>/dev/null; then
+                local KERNEL_RELEASE_TAG="" KERNEL_IMAGE_DEB="" KERNEL_IMAGE_SHA256="" KERNEL_HEADERS_DEB="" KERNEL_HEADERS_SHA256=""
+                # shellcheck disable=SC1090
+                source "${out_dir}/native-manifest.env"
+                if [[ -n "$KERNEL_RELEASE_TAG" && -n "$KERNEL_IMAGE_DEB" ]]; then
+                    local kbase="https://github.com/${repo}/releases/download/${KERNEL_RELEASE_TAG}"
+                    download_with_fallback "${kbase}/${KERNEL_IMAGE_DEB}" "${out_dir}/${KERNEL_IMAGE_DEB}" || return 1
+                    verify_sha256 "${out_dir}/${KERNEL_IMAGE_DEB}" "${KERNEL_IMAGE_SHA256:-}" || return 1
+                    if [[ -n "${KERNEL_HEADERS_DEB:-}" ]]; then
+                        if download_with_fallback "${kbase}/${KERNEL_HEADERS_DEB}" "${out_dir}/${KERNEL_HEADERS_DEB}"; then
+                            verify_sha256 "${out_dir}/${KERNEL_HEADERS_DEB}" "${KERNEL_HEADERS_SHA256:-}" || rm -f "${out_dir}/${KERNEL_HEADERS_DEB}"
+                        fi
+                    fi
+                    return 0
+                fi
+            fi
+            rel_prefix="kernel-hades-dv-"
+            ;;
+        cb1)
+            rel_prefix="kernel-(cb1-)?dv-"
+            ;;
+        hades)
+            rel_prefix="kernel-upstream-hades-dv-"
+            ;;
+        *)
+            echo "[错误] 未知内核分支: ${variant}" >&2
+            return 1
+            ;;
+    esac
+
+    echo ">>> 正在查询 ${repo} 上适配 ${variant} 的内核 Release..."
+    if ! json="$(curl -fsSL --connect-timeout 15 --max-time 30 "https://api.github.com/repos/${repo}/releases" 2>/dev/null)"; then
+        echo "[错误] 无法访问 GitHub API 查询 ${repo} 的内核包。" >&2
+        return 1
+    fi
+
+    local parsed
+    parsed="$(python3 - "$rel_prefix" << 'PY' <<< "$json"
+import json, re, sys
+pat = re.compile("^" + sys.argv[1])
+rels = json.loads(sys.stdin.read())
+for r in rels:
+    if r.get("draft"):
+        continue
+    tag = r.get("tag_name", "")
+    if not pat.match(tag):
+        continue
+    img = ("", "")
+    hdr = ("", "")
+    for a in r.get("assets", []):
+        name = a.get("name", "")
+        url = a.get("browser_download_url", "")
+        if name.startswith("linux-image-") and name.endswith(".deb"):
+            img = (name, url)
+        elif name.startswith("linux-headers-") and name.endswith(".deb"):
+            hdr = (name, url)
+    if img[0]:
+        print(tag)
+        print(img[0])
+        print(img[1])
+        print(hdr[0])
+        print(hdr[1])
+        break
+PY
+)"
+    tag="$(echo "$parsed" | sed -n '1p')"
+    img_name="$(echo "$parsed" | sed -n '2p')"
+    img_url="$(echo "$parsed" | sed -n '3p')"
+    hdr_name="$(echo "$parsed" | sed -n '4p')"
+    hdr_url="$(echo "$parsed" | sed -n '5p')"
+
+    if [[ -z "$tag" || -z "$img_url" ]]; then
+        if [[ "$variant" == "hades" ]]; then
+            echo "[错误] 仓库 ${repo} 尚未发布原版 Hades 内核 (kernel-upstream-hades-dv-*)。" >&2
+            echo "       请在 GitHub Actions 手动运行 workflow 并勾选 build_upstream_hades_kernel，或用 --offline 指定 .deb 目录。" >&2
+        else
+            echo "[错误] 未能在 ${repo} 找到匹配 ${variant} 的内核 .deb Release。" >&2
+        fi
+        return 1
+    fi
+
+    echo ">>> 找到 ${variant} 内核 Release: ${tag} (${img_name})"
+    download_with_fallback "$img_url" "${out_dir}/${img_name}" || return 1
+    if [[ -n "$hdr_url" && -n "$hdr_name" ]]; then
+        download_with_fallback "$hdr_url" "${out_dir}/${hdr_name}" || rm -f "${out_dir}/${hdr_name}"
+    fi
+}
+
+apply_fnos_module_tar() {
+    local kver="$1"
+    local tar_path="$2"
+    echo ">>> 正在向飞牛内核 (${kver}) 无损注入杜比视界驱动模块..."
+    rm -rf "/lib/modules/${kver}/updates/dv"
+    mkdir -p "/lib/modules/${kver}/updates/dv"
+    tar -xzf "$tar_path" -C "/lib/modules/${kver}/updates/dv"
+
+    mkdir -p /etc/depmod.d /etc/modprobe.d
+    cat > /etc/depmod.d/kodi-dv.conf << 'EOF'
+override i915 * updates/dv
+override amdgpu * updates/dv
+EOF
+    cat > /etc/modprobe.d/kodi-dv-audio.conf << 'EOF'
+options snd-intel-dspcfg dsp_driver=1
+blacklist snd_pcsp
+EOF
+    depmod -a "$kver"
+    if command -v update-initramfs >/dev/null 2>&1; then
+        update-initramfs -u -k "$kver"
+    fi
+    echo ">>> [OK] 飞牛内核 (${kver}) 杜比视界无损驱动已注入，重启后生效。"
+}
+
+fnos_install_modules() {
+    local kver="$1"
+    local offline_dir="${2:-}"
+    local variant="${3:-flhs}"
+    local activate="${4:-1}"
+    local repo
+    repo="$(variant_kernel_repo "$variant")"
+    local cache_dir="/var/cache/kodi-dv/fnos-modules/${variant}"
+    local legacy_cache="/var/cache/kodi-dv"
+    local bundle="fnos-${kver}-dv-modules.tar.gz"
+    local tar_path=""
+    mkdir -p "$cache_dir"
+
+    if [[ -n "$offline_dir" && -f "${offline_dir}/${variant}/${bundle}" ]]; then
+        cp -f "${offline_dir}/${variant}/${bundle}" "${cache_dir}/${bundle}"
+        tar_path="${cache_dir}/${bundle}"
+    elif [[ -n "$offline_dir" && -f "${offline_dir}/${bundle}" ]]; then
+        cp -f "${offline_dir}/${bundle}" "${cache_dir}/${bundle}"
+        tar_path="${cache_dir}/${bundle}"
+    elif [[ -f "${cache_dir}/${bundle}" ]]; then
+        tar_path="${cache_dir}/${bundle}"
+    elif [[ "$variant" == "flhs" && -f "${legacy_cache}/${bundle}" ]]; then
+        cp -f "${legacy_cache}/${bundle}" "${cache_dir}/${bundle}"
+        tar_path="${cache_dir}/${bundle}"
+    else
+        local tmpd="/tmp/kodi-dv-fnos-$$"
+        mkdir -p "$tmpd"
+        local base_url="https://github.com/${repo}/releases/download/fnos-dv-modules"
+        download_with_fallback "${base_url}/fnos-modules-sha256.txt" "${tmpd}/sha.txt" >/dev/null 2>&1 || true
+        if download_with_fallback "${base_url}/${bundle}" "${tmpd}/${bundle}"; then
+            local exp_sha=""
+            if [[ -f "${tmpd}/sha.txt" ]]; then
+                exp_sha="$(awk -v fn="$bundle" '{n=$2; sub(/^\*/,"",n); sub(/^.*\//,"",n); if(n==fn) print tolower($1)}' "${tmpd}/sha.txt" | head -n 1 || true)"
+            fi
+            verify_sha256 "${tmpd}/${bundle}" "$exp_sha" || { rm -rf "$tmpd"; return 1; }
+            mv -f "${tmpd}/${bundle}" "${cache_dir}/${bundle}"
+            rm -rf "$tmpd"
+            tar_path="${cache_dir}/${bundle}"
+        elif [[ "$variant" == "cb1" ]]; then
+            local cb1_raw="https://raw.githubusercontent.com/zhang1yun1/libreelec-x86-DV/main/docker-dv/${bundle}"
+            if download_with_fallback "$cb1_raw" "${tmpd}/${bundle}"; then
+                mv -f "${tmpd}/${bundle}" "${cache_dir}/${bundle}"
+                rm -rf "$tmpd"
+                tar_path="${cache_dir}/${bundle}"
+            else
+                rm -rf "$tmpd"
+                echo "[警告] 未找到适配飞牛内核 ${kver} 的 CB1 预编译模块 (${bundle})。" >&2
+                return 1
+            fi
+        else
+            rm -rf "$tmpd"
+            echo "[警告] 未找到适配飞牛内核 ${kver} 的 ${variant} 预编译模块 (${bundle})。" >&2
+            return 1
+        fi
+    fi
+
+    if [[ "$activate" -eq 1 ]]; then
+        apply_fnos_module_tar "$kver" "$tar_path"
+    else
+        echo ">>> [OK] 已缓存飞牛 ${variant} 驱动模块: ${tar_path}"
+    fi
+}
+
+pick_variant_deb() {
+    local deb_dir="$1"
+    local kind="$2"    # image | headers
+    local variant="$3"
+    local all
+    all="$(ls -1 "${deb_dir}"/linux-"${kind}"-*-dv_*.deb 2>/dev/null | sort -V || true)"
+    case "$variant" in
+        hades)
+            echo "$all" | grep -E -- '-hades-dv_' | tail -n 1 || true
+            ;;
+        cb1)
+            local hit
+            hit="$(echo "$all" | grep -E -- '-cb1-dv_' | tail -n 1 || true)"
+            [[ -z "$hit" ]] && hit="$(echo "$all" | grep -E -- "linux-${kind}-7\\.2\\.[0-9]+-dv_" | tail -n 1 || true)"
+            echo "$hit"
+            ;;
+        flhs|*)
+            local hit
+            hit="$(echo "$all" | grep -E -- '-flhs-dv_' | tail -n 1 || true)"
+            [[ -z "$hit" ]] && hit="$(echo "$all" | grep -vE -- '-(hades|cb1)-dv_' | tail -n 1 || true)"
+            echo "$hit"
+            ;;
+    esac
+}
+
+cmd_kernel_install() {
+    require_root
+    load_config
+
+    local mode="auto"
+    local offline_dir=""
+    local variant="${ACTIVE_VARIANT:-flhs}"
+    local no_activate=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --full-kernel) mode="full"; shift ;;
+            --safe-boot)   mode="safe"; shift ;;
+            --fnos-dv)     mode="fnos"; shift ;;
+            --variant)     variant="$2"; shift 2 ;;
+            --offline)     offline_dir="$2"; shift 2 ;;
+            --no-activate) no_activate=1; shift ;;
+            *)             echo "[错误] 未知内核安装参数: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    case "$variant" in
+        flhs|hades|cb1) ;;
+        *) echo "[错误] 不支持的内核分支: ${variant} (可选 flhs|hades|cb1)" >&2; exit 1 ;;
+    esac
+
+    if [[ "$mode" == "auto" ]]; then
+        if [[ -d /usr/trim ]]; then
+            mode="fnos"
+        else
+            mode="full"
+        fi
+    fi
+
+    local saved_orig
+    saved_orig="$(detect_saved_orig_kernel)"
+
+    if [[ "$mode" == "fnos" ]]; then
+        local fnos_kver
+        fnos_kver="$(detect_target_fnos_kernel)"
+        if [[ -z "$fnos_kver" ]]; then
+            echo "[错误] 未找到可用的飞牛原生内核，可尝试 --full-kernel 安装完整 DV 内核。" >&2
+            exit 1
+        fi
+        local do_act=1
+        [[ "$no_activate" -eq 1 ]] && do_act=0
+        if fnos_install_modules "$fnos_kver" "$offline_dir" "$variant" "$do_act"; then
+            return 0
+        fi
+        echo ">>> 飞牛模块不可用，如需安装独立完整内核请执行: kodi-dv kernel-install --variant ${variant} --safe-boot" >&2
+        exit 1
+    fi
+
+    local tmpd=""
+    local deb_dir=""
+    local img_deb="" hdr_deb=""
+    if [[ -n "$offline_dir" && -d "$offline_dir" ]]; then
+        img_deb="$(pick_variant_deb "$offline_dir" image "$variant")"
+        if [[ -n "$img_deb" ]]; then
+            deb_dir="$offline_dir"
+        elif [[ -d "${offline_dir}/debs" ]]; then
+            img_deb="$(pick_variant_deb "${offline_dir}/debs" image "$variant")"
+            [[ -n "$img_deb" ]] && deb_dir="${offline_dir}/debs"
+        fi
+    fi
+
+    if [[ -z "$deb_dir" ]]; then
+        tmpd="$(mktemp -d /tmp/kodi-dv-kdeb.XXXXXX)"
+        deb_dir="$tmpd"
+        if ! fetch_variant_kernel_debs "$variant" "$tmpd"; then
+            rm -rf "$tmpd"
+            exit 1
+        fi
+        img_deb="$(pick_variant_deb "$deb_dir" image "$variant")"
+        [[ -z "$img_deb" ]] && img_deb="$(ls -1 "${deb_dir}"/linux-image-*.deb 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+
+    [[ -n "$img_deb" && -f "$img_deb" ]] || { [[ -n "$tmpd" ]] && rm -rf "$tmpd"; echo "[错误] 未找到 ${variant} 的 linux-image .deb 包。" >&2; exit 1; }
+    hdr_deb="$(pick_variant_deb "$deb_dir" headers "$variant")"
+    [[ -z "$hdr_deb" ]] && hdr_deb="$(ls -1 "${deb_dir}"/linux-headers-*.deb 2>/dev/null | sort -V | tail -n 1 || true)"
+
+    local kernel_ver
+    kernel_ver="$(dpkg-deb -f "$img_deb" Package | sed 's/^linux-image-//')"
+
+    if [[ ! -f /etc/default/grub.kodi-dv.bak && -f /etc/default/grub ]]; then
+        cp -f /etc/default/grub /etc/default/grub.kodi-dv.bak
+    fi
+    if [[ ! -f /etc/kodi-dv-original-kernel && -n "$saved_orig" ]]; then
+        echo "$saved_orig" > /etc/kodi-dv-original-kernel
+    fi
+    mkdir -p /etc/modprobe.d
+    cat > /etc/modprobe.d/kodi-dv-audio.conf << 'EOF'
+options snd-intel-dspcfg dsp_driver=1
+blacklist snd_pcsp
+EOF
+
+    if grep -qi "AuthenticAMD" /proc/cpuinfo 2>/dev/null || grep -qi "0x1002" /sys/class/drm/*/device/vendor 2>/dev/null; then
+        if [[ ! -d /lib/firmware/amdgpu && ! -d /usr/lib/firmware/amdgpu ]]; then
+            echo ">>> 检测到 AMD 平台缺少 /lib/firmware/amdgpu，尝试通过 apt 安装固件..."
+            DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y firmware-amd-graphics amd64-microcode || true
+        fi
+    fi
+
+    echo ">>> 正在安装 ${variant} 内核包: $(basename "$img_deb")"
+    if [[ -n "$hdr_deb" && -f "$hdr_deb" ]]; then
+        DEBIAN_FRONTEND=noninteractive dpkg -i "$img_deb" "$hdr_deb"
+    else
+        DEBIAN_FRONTEND=noninteractive dpkg -i "$img_deb"
+    fi
+    if command -v update-initramfs >/dev/null 2>&1 && [[ -n "$kernel_ver" ]]; then
+        update-initramfs -u -k "$kernel_ver"
+    fi
+
+    if [[ -d "${INSTALL_DIR}/variants/${variant}" ]]; then
+        echo "$kernel_ver" > "${INSTALL_DIR}/variants/${variant}/KERNEL_VER"
+    fi
+
+    if [[ "$no_activate" -eq 0 && -f /etc/default/grub ]]; then
+        if [[ "$mode" == "safe" && -n "$saved_orig" ]] && command -v grub-set-default >/dev/null 2>&1 && command -v grub-reboot >/dev/null 2>&1; then
+            sed -i 's/^GRUB_TIMEOUT=0/GRUB_TIMEOUT=5/' /etc/default/grub 2>/dev/null || true
+            sed -i 's/^GRUB_TIMEOUT_STYLE=hidden/GRUB_TIMEOUT_STYLE=menu/' /etc/default/grub 2>/dev/null || true
+            sed -i 's|^GRUB_DEFAULT=.*|GRUB_DEFAULT=saved|' /etc/default/grub
+            update-grub
+            local submenu_id orig_entry_id new_entry_id
+            submenu_id="$(grep 'gnulinux-advanced-' /boot/grub/grub.cfg 2>/dev/null | head -n 1 | sed -n "s/.*'\(gnulinux-advanced-[^']*\)'.*/\1/p" || true)"
+            orig_entry_id="$(grep "gnulinux-${saved_orig}-advanced-" /boot/grub/grub.cfg 2>/dev/null | head -n 1 | sed -n "s/.*'\(gnulinux-${saved_orig}-advanced-[^']*\)'.*/\1/p" || true)"
+            new_entry_id="$(grep "gnulinux-${kernel_ver}-advanced-" /boot/grub/grub.cfg 2>/dev/null | head -n 1 | sed -n "s/.*'\(gnulinux-${kernel_ver}-advanced-[^']*\)'.*/\1/p" || true)"
+            if [[ -n "$submenu_id" && -n "$orig_entry_id" && -n "$new_entry_id" ]]; then
+                grub-set-default "${submenu_id}>${orig_entry_id}"
+                grub-reboot "${submenu_id}>${new_entry_id}"
+                echo ">>> [OK] 已配置安全试引导：下次重启试引导 ${kernel_ver}，异常重启自动回退 ${saved_orig}。"
+            else
+                grub-reboot 0 2>/dev/null || true
+            fi
+        else
+            if ! grub_set_kernel_entry "$kernel_ver" full; then
+                sed -i 's|^GRUB_DEFAULT=.*|GRUB_DEFAULT=0|' /etc/default/grub
+                if command -v grub-editenv >/dev/null 2>&1 && [[ -f /boot/grub/grubenv ]]; then
+                    grub-editenv /boot/grub/grubenv unset next_entry 2>/dev/null || true
+                    grub-editenv /boot/grub/grubenv unset saved_entry 2>/dev/null || true
+                fi
+                command -v update-grub >/dev/null 2>&1 && update-grub
+            fi
+        fi
+    fi
+
+    [[ -n "$tmpd" ]] && rm -rf "$tmpd"
+    echo ">>> [OK] ${variant} 杜比视界定制内核 (${kernel_ver}) 安装完成。"
+}
+
+cmd_kernel_restore() {
+    require_root
+    local saved_orig
+    saved_orig="$(detect_saved_orig_kernel)"
+    if [[ -z "$saved_orig" ]]; then
+        echo "[错误] 未检测到非 -dv 原系统内核，已中止还原。" >&2
+        exit 1
+    fi
+    for dv_dir in /lib/modules/*/updates/dv; do
+        if [[ -d "$dv_dir" ]]; then
+            local kv
+            kv="$(basename "$(dirname "$(dirname "$dv_dir")")")"
+            rm -rf "$dv_dir"
+            rmdir "/lib/modules/${kv}/updates" 2>/dev/null || true
+            [[ -d "/lib/modules/${kv}" ]] && depmod -a "$kv" || true
+            [[ -f "/boot/vmlinuz-${kv}" ]] && command -v update-initramfs >/dev/null 2>&1 && update-initramfs -u -k "$kv" || true
+        fi
+    done
+    rm -f /etc/depmod.d/kodi-dv.conf /etc/modprobe.d/kodi-dv-audio.conf
+
+    local dv_pkgs
+    dv_pkgs="$(dpkg-query -W -f='${Package} ' 'linux-image-*dv*' 'linux-headers-*dv*' 2>/dev/null || true)"
+    if [[ -n "$dv_pkgs" ]]; then
+        # shellcheck disable=SC2086
+        DEBIAN_FRONTEND=noninteractive dpkg --purge --force-all $dv_pkgs || true
+    fi
+    rm -f /boot/vmlinuz-*dv* /boot/initrd.img-*dv* /boot/config-*dv* /boot/System.map-*dv*
+
+    if [[ -f /etc/default/grub.kodi-dv.bak ]]; then
+        cp -f /etc/default/grub.kodi-dv.bak /etc/default/grub
+    else
+        sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=0/' /etc/default/grub 2>/dev/null || true
+    fi
+    if command -v grub-editenv >/dev/null 2>&1 && [[ -f /boot/grub/grubenv ]]; then
+        grub-editenv /boot/grub/grubenv unset next_entry 2>/dev/null || true
+        grub-editenv /boot/grub/grubenv unset saved_entry 2>/dev/null || true
+    fi
+    command -v update-grub >/dev/null 2>&1 && update-grub
+    echo ">>> [OK] 已还原纯净原系统内核 (${saved_orig})，请执行 reboot 重启生效。"
+}
+
+cmd_kernel_switch_orig() {
+    require_root
+    local saved_orig
+    saved_orig="$(detect_saved_orig_kernel)"
+    if [[ -z "$saved_orig" ]]; then
+        echo "[错误] 未检测到原系统内核。" >&2
+        exit 1
+    fi
+    local submenu_id entry_id
+    submenu_id="$(grep 'gnulinux-advanced-' /boot/grub/grub.cfg 2>/dev/null | head -n 1 | sed -n "s/.*'\(gnulinux-advanced-[^']*\)'.*/\1/p" || true)"
+    entry_id="$(grep "gnulinux-${saved_orig}-advanced-" /boot/grub/grub.cfg 2>/dev/null | head -n 1 | sed -n "s/.*'\(gnulinux-${saved_orig}-advanced-[^']*\)'.*/\1/p" || true)"
+    if [[ -n "$submenu_id" && -n "$entry_id" && -f /etc/default/grub ]]; then
+        sed -i "s|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"${submenu_id}>${entry_id}\"|" /etc/default/grub
+        update-grub
+        echo ">>> [OK] 已将默认引导内核切回 ${saved_orig}，请执行 reboot 重启生效。"
+    else
+        echo "[错误] 未能在 /boot/grub/grub.cfg 中定位 ${saved_orig} 的引导项。" >&2
+        exit 1
+    fi
+}
+
+cmd_list() {
+    load_config
+    echo "=== 已安装的 LibreELEC 原生分支 (模式 1) ==="
+    local found=0
+    for v in hades flhs cb1; do
+        local vdir="${INSTALL_DIR}/variants/${v}"
+        if [[ -f "${vdir}/SYSTEM.squashfs" ]]; then
+            found=1
+            local mark=" "
+            [[ "${ACTIVE_VARIANT:-}" == "$v" ]] && mark="*"
+            local ver="未知" kver="" sdir="" du_sz=""
+            [[ -f "${vdir}/VERSION" ]] && ver="$(cat "${vdir}/VERSION" 2>/dev/null || echo '未知')"
+            kver="$(detect_variant_kernel "$v")"
+            if [[ -n "${STORAGE_ROOT:-}" ]]; then
+                sdir="${STORAGE_ROOT%/}/${v}"
+            else
+                sdir="/var/lib/libreelec-hades/${v}"
+            fi
+            [[ -d "$sdir" ]] && du_sz="$(du -sh "$sdir" 2>/dev/null | awk '{print $1}')"
+            printf " %s %-6s | 版本: %-22s | 内核: %-20s | 存储: %s (%s)\n" \
+                "$mark" "$v" "$ver" "${kver:-<未安装/共用宿主机>}" "$sdir" "${du_sz:-0}"
+        fi
+    done
+    if [[ "$found" -eq 0 ]]; then
+        if [[ -f "${INSTALL_DIR}/SYSTEM.squashfs" ]]; then
+            local ver="未知"
+            [[ -f "${INSTALL_DIR}/VERSION" ]] && ver="$(cat "${INSTALL_DIR}/VERSION" 2>/dev/null || echo '未知')"
+            echo " * legacy | 版本: ${ver} | 存储: ${STORAGE_DIR}"
+        else
+            echo "  (尚未安装任何版本)"
+        fi
+    fi
+}
+
+cmd_switch() {
+    require_root
+    load_config
+
+    local target="${1:-}"
+    if [[ -z "$target" ]]; then
+        echo "用法: kodi-dv switch <hades|flhs|cb1> [--no-reboot] [--keep-kernel] [--once]" >&2
+        exit 1
+    fi
+    shift
+
+    local no_reboot=0 keep_kernel=0 boot_once=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-reboot)   no_reboot=1; shift ;;
+            --keep-kernel) keep_kernel=1; shift ;;
+            --once)        boot_once=1; shift ;;
+            *)             echo "[错误] 未知切换参数: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    case "$target" in
+        hades|flhs|cb1) ;;
+        *) echo "[错误] 无效分支名: ${target} (可选 hades|flhs|cb1)" >&2; exit 1 ;;
+    esac
+
+    local vdir="${INSTALL_DIR}/variants/${target}"
+    if [[ ! -f "${vdir}/SYSTEM.squashfs" ]]; then
+        echo "[错误] 尚未安装分支 '${target}' (${vdir}/SYSTEM.squashfs 不存在)。" >&2
+        echo "       请运行 install-libreelec.sh --mode native --update --variants ${target}" >&2
+        exit 1
+    fi
+
+    local new_storage="${STORAGE_ROOT:-/var/lib/libreelec-hades}"
+    new_storage="${new_storage%/}/${target}"
+    mkdir -p "$new_storage"
+
+    local was_active=0
+    systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null && was_active=1
+
+    save_config_var "ACTIVE_VARIANT" "$target"
+    save_config_var "STORAGE_DIR" "$new_storage"
+    ln -sfn "${vdir}/SYSTEM.squashfs" "${INSTALL_DIR}/SYSTEM.squashfs"
+    if [[ -f "${vdir}/VERSION" ]]; then
+        cp -f "${vdir}/VERSION" "${INSTALL_DIR}/VERSION"
+    fi
+
+    echo "[OK] 用户态与存储已切换至: ${target} (${new_storage})"
+
+    if [[ "$keep_kernel" -eq 1 ]]; then
+        [[ "$was_active" -eq 1 ]] && systemctl restart "${SERVICE_NAME}" || true
+        return 0
+    fi
+
+    local cur_k
+    cur_k="$(uname -r)"
+
+    # 飞牛 FnOS 无损驱动注入环境
+    if [[ -d /usr/trim ]] && ! is_dv_kernel_ver "$cur_k"; then
+        local fnos_bundle="/var/cache/kodi-dv/fnos-modules/${target}/fnos-${cur_k}-dv-modules.tar.gz"
+        if [[ "$target" == "flhs" && ! -f "$fnos_bundle" && -f "/var/cache/kodi-dv/fnos-${cur_k}-dv-modules.tar.gz" ]]; then
+            fnos_bundle="/var/cache/kodi-dv/fnos-${cur_k}-dv-modules.tar.gz"
+        fi
+        if [[ -f "$fnos_bundle" ]]; then
+            apply_fnos_module_tar "$cur_k" "$fnos_bundle"
+            if [[ "$no_reboot" -eq 0 ]]; then
+                if [[ -t 0 ]]; then
+                    printf "需要重启宿主机以加载 %s 的核显驱动模块，是否立即重启? [y/N]: " "$target"
+                    read -r ans
+                    [[ "$ans" =~ ^(y|Y|yes|YES)$ ]] && { systemctl reboot || reboot; }
+                else
+                    echo "请执行 sudo reboot 重启使飞牛 ${target} 核显模块生效。"
+                fi
+            fi
+        else
+            echo "[警告] 未缓存适配当前飞牛内核 (${cur_k}) 的 ${target} 模块，仅切换用户态。"
+            echo "       如需切换配套模块可尝试: sudo kodi-dv kernel-install --variant ${target} --fnos-dv"
+            [[ "$was_active" -eq 1 ]] && systemctl restart "${SERVICE_NAME}" || true
+        fi
+        return 0
+    fi
+
+    # Debian/Ubuntu .deb 定制内核环境
+    local target_kver
+    target_kver="$(detect_variant_kernel "$target")"
+    if [[ -z "$target_kver" || ! -f "/boot/vmlinuz-${target_kver}" ]]; then
+        echo "[警告] 未在 /boot 中找到适配 '${target}' 的 DV 内核，当前仅切换 Kodi 用户态。"
+        echo "       如需安装对应内核请执行: sudo kodi-dv kernel-install --variant ${target}"
+        [[ "$was_active" -eq 1 ]] && systemctl restart "${SERVICE_NAME}" || true
+        return 0
+    fi
+
+    if [[ "$cur_k" == "$target_kver" ]]; then
+        echo ">>> 当前运行内核已是 ${cur_k}，无需重启宿主机！"
+        if [[ "$was_active" -eq 1 ]]; then
+            systemctl restart "${SERVICE_NAME}"
+            echo ">>> [OK] 已重启 Kodi 服务，正在运行 ${target}。"
+        else
+            echo ">>> 执行 sudo kodi-dv start 即可启动 ${target}。"
+        fi
+        return 0
+    fi
+
+    local gmode="full"
+    [[ "$boot_once" -eq 1 ]] && gmode="once"
+    if grub_set_kernel_entry "$target_kver" "$gmode"; then
+        echo ">>> [OK] GRUB 已指向 ${target} 配套内核 (${target_kver})。"
+        if [[ "$no_reboot" -eq 0 ]]; then
+            if [[ -t 0 ]]; then
+                printf "需要重启以进入内核 %s，是否立即重启? [y/N]: " "$target_kver"
+                read -r ans
+                [[ "$ans" =~ ^(y|Y|yes|YES)$ ]] && { systemctl reboot || reboot; }
+            else
+                echo "请执行 sudo reboot 重启以进入内核 ${target_kver}。"
+            fi
+        fi
+    else
+        echo "[警告] 未能在 /boot/grub/grub.cfg 中定位 ${target_kver} 菜单项，请手动检查 GRUB。" >&2
+    fi
+}
+
+cmd_status() {
+    load_config
+    local svc_state="not-installed"
+    if systemctl list-unit-files "${SERVICE_NAME}" 2>/dev/null | grep -q "${SERVICE_NAME}"; then
+        svc_state="$(systemctl is-active "${SERVICE_NAME}" 2>/dev/null || true)"
+    fi
+    local installed_ver="(未安装)"
+    if [[ -n "${ACTIVE_VARIANT:-}" && -f "${INSTALL_DIR}/variants/${ACTIVE_VARIANT}/VERSION" ]]; then
+        installed_ver="$(cat "${INSTALL_DIR}/variants/${ACTIVE_VARIANT}/VERSION" 2>/dev/null || echo '(未知)')"
+    elif [[ -f "${INSTALL_DIR}/VERSION" ]]; then
+        installed_ver="$(cat "${INSTALL_DIR}/VERSION" 2>/dev/null || echo '(未知)')"
+    fi
+    local active_sq="${INSTALL_DIR}/SYSTEM.squashfs"
+    if [[ -n "${ACTIVE_VARIANT:-}" && -f "${INSTALL_DIR}/variants/${ACTIVE_VARIANT}/SYSTEM.squashfs" ]]; then
+        active_sq="${INSTALL_DIR}/variants/${ACTIVE_VARIANT}/SYSTEM.squashfs"
+    fi
+    local dv_ready="未就绪（请安装并重启进入 -dv 内核）"
+    if dv_runtime_loaded; then
+        dv_ready="已激活 (i915 DV / amdgpu dv_standard)"
+    elif is_dv_kernel_ver "$(uname -r)"; then
+        dv_ready="当前为 DV 内核（等待显卡模块加载）"
+    fi
+    local orig_k=""
+    [[ -f /etc/kodi-dv-original-kernel ]] && orig_k="$(cat /etc/kodi-dv-original-kernel 2>/dev/null || true)"
+
+    echo "================================================================"
+    echo "  LibreELEC (原生无 Docker 模式) 运行状态"
+    echo "================================================================"
+    echo "  systemd 服务状态 : ${svc_state} (${SERVICE_NAME})"
+    echo "  当前激活分支     : ${ACTIVE_VARIANT:-legacy}"
+    echo "  当前用户态版本   : ${installed_ver}"
+    echo "  用户态 SquashFS  : ${active_sq}"
+    echo "  持久化 /storage  : ${STORAGE_DIR}"
+    echo "  媒体目录映射     : ${MEDIA_MOUNTS}"
+    echo "  当前运行内核     : $(uname -r)"
+    echo "  杜比视界驱动状态 : ${dv_ready}"
+    [[ -n "$orig_k" ]] && echo "  保留原系统内核   : ${orig_k}"
+    echo "================================================================"
+}
+
+cmd_mount_list() {
+    load_config
+    echo "当前媒体映射 (宿主机目录 -> Kodi 内目录):"
+    for entry in ${MEDIA_MOUNTS:-}; do
+        echo "  - ${entry%%:*} -> ${entry#*:}"
+    done
+}
+
+cmd_mount_add() {
+    require_root
+    load_config
+    local host_dir="${1:-}"
+    local guest_dir="${2:-}"
+    if [[ -z "$host_dir" ]]; then
+        echo "用法: kodi-dv mount-add <宿主机目录> [Kodi内路径]" >&2
+        exit 1
+    fi
+    if [[ "$host_dir" == *" "* || "$guest_dir" == *" "* || "$host_dir" == *":"* || "$guest_dir" == *":"* ]]; then
+        echo "[错误] 挂载路径暂不支持空格或冒号字符。" >&2
+        exit 1
+    fi
+    host_dir="${host_dir%/}"
+    [[ -n "$host_dir" ]] || host_dir="/"
+    if [[ -z "$guest_dir" ]]; then
+        if [[ "$host_dir" == "/media" ]]; then
+            guest_dir="/var/media"
+        else
+            guest_dir="/var/media/$(basename "$host_dir")"
+        fi
+    fi
+    local new_list=()
+    local entry
+    for entry in ${MEDIA_MOUNTS:-}; do
+        [[ "${entry%%:*}" == "$host_dir" ]] && continue
+        new_list+=("$entry")
+    done
+    new_list+=("${host_dir}:${guest_dir}")
+    save_config_var "MEDIA_MOUNTS" "${new_list[*]}"
+    echo "[OK] 已添加媒体映射: ${host_dir} -> ${guest_dir}（重启服务生效: kodi-dv restart）"
+}
+
+cmd_mount_rm() {
+    require_root
+    load_config
+    local host_dir="${1:-}"
+    if [[ -z "$host_dir" ]]; then
+        echo "用法: kodi-dv mount-rm <宿主机目录>" >&2
+        exit 1
+    fi
+    host_dir="${host_dir%/}"
+    local new_list=()
+    local entry removed=0
+    for entry in ${MEDIA_MOUNTS:-}; do
+        if [[ "${entry%%:*}" == "$host_dir" ]]; then
+            removed=1
+            continue
+        fi
+        new_list+=("$entry")
+    done
+    if [[ "$removed" -eq 0 ]]; then
+        echo "[提示] 未找到挂载记录: ${host_dir}"
+        return 0
+    fi
+    save_config_var "MEDIA_MOUNTS" "${new_list[*]}"
+    echo "[OK] 已移除媒体映射: ${host_dir}（重启服务生效: kodi-dv restart）"
+}
+
+cmd_update() {
+    require_root
+    load_config
+    local do_user=1 do_kernel=0 offline=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --userland-only) do_user=1; do_kernel=0; shift ;;
+            --kernel-only)   do_user=0; do_kernel=1; shift ;;
+            --all)           do_user=1; do_kernel=1; shift ;;
+            --offline)       offline="$2"; shift 2 ;;
+            --mirror)        GH_MIRROR="$2"; shift 2 ;;
+            *)               echo "[错误] 未知更新参数: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    local was_active=0
+    systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null && was_active=1
+
+    local tmpd
+    tmpd="$(mktemp -d /tmp/kodi-dv-upd.XXXXXX)"
+    trap 'rm -rf "$tmpd"' RETURN
+
+    local src_dir="$offline"
+    if [[ -n "$offline" && -f "$offline" && "$offline" == *.tar ]]; then
+        tar -xf "$offline" -C "$tmpd"
+        _sq_hit="$(find "$tmpd" -maxdepth 2 -name 'SYSTEM.squashfs' | head -n 1 || true)"
+        src_dir="${_sq_hit:+$(dirname "$_sq_hit")}"
+    fi
+
+    if [[ -n "$src_dir" && -d "$src_dir" ]]; then
+        if [[ "$do_user" -eq 1 ]]; then
+            [[ -f "${src_dir}/SYSTEM.squashfs" ]] || { echo "[错误] 离线目录缺少 SYSTEM.squashfs" >&2; exit 1; }
+            if [[ -f "${src_dir}/SHA256SUMS" ]]; then
+                local exp
+                exp="$(awk '$2=="SYSTEM.squashfs" || $2=="*SYSTEM.squashfs" {print tolower($1); exit}' "${src_dir}/SHA256SUMS" || true)"
+                verify_sha256 "${src_dir}/SYSTEM.squashfs" "$exp"
+            fi
+            [[ "$was_active" -eq 1 ]] && systemctl stop "${SERVICE_NAME}" || true
+            mkdir -p "${INSTALL_DIR}"
+            cp -f "${src_dir}/SYSTEM.squashfs" "${INSTALL_DIR}/SYSTEM.squashfs.new"
+            mv -f "${INSTALL_DIR}/SYSTEM.squashfs.new" "${INSTALL_DIR}/SYSTEM.squashfs"
+            [[ -f "${src_dir}/VERSION" ]] && cp -f "${src_dir}/VERSION" "${INSTALL_DIR}/VERSION"
+            [[ -f "${src_dir}/kodi-dv" ]] && install -m 0755 "${src_dir}/kodi-dv" /usr/local/bin/kodi-dv
+            echo "[OK] 用户态已离线更新至: $(cat "${INSTALL_DIR}/VERSION" 2>/dev/null || echo '未知')"
+        fi
+        if [[ "$do_kernel" -eq 1 ]]; then
+            cmd_kernel_install --offline "$src_dir"
+        fi
+    else
+        echo ">>> 正在检查远端原生发布清单..."
+        fetch_manifest "${tmpd}/native-manifest.env"
+        local USERLAND_TAG="" SQUASHFS_FILE="" SQUASHFS_SHA256=""
+        # shellcheck disable=SC1090
+        source "${tmpd}/native-manifest.env"
+        if [[ "$do_user" -eq 1 ]]; then
+            local cur_ver=""
+            [[ -f "${INSTALL_DIR}/VERSION" ]] && cur_ver="$(cat "${INSTALL_DIR}/VERSION" 2>/dev/null || true)"
+            local base="https://github.com/${GITHUB_REPO}/releases/download/native-hades-dv"
+            echo ">>> 当前版本: ${cur_ver:-未安装} -> 最新版本: ${USERLAND_TAG}"
+            download_with_fallback "${base}/${SQUASHFS_FILE}" "${tmpd}/SYSTEM.squashfs"
+            verify_sha256 "${tmpd}/SYSTEM.squashfs" "${SQUASHFS_SHA256:-}"
+            if download_with_fallback "${base}/kodi-dv" "${tmpd}/kodi-dv" >/dev/null 2>&1; then
+                install -m 0755 "${tmpd}/kodi-dv" /usr/local/bin/kodi-dv
+            fi
+            [[ "$was_active" -eq 1 ]] && systemctl stop "${SERVICE_NAME}" || true
+            mkdir -p "${INSTALL_DIR}"
+            mv -f "${tmpd}/SYSTEM.squashfs" "${INSTALL_DIR}/SYSTEM.squashfs"
+            echo "${USERLAND_TAG}" > "${INSTALL_DIR}/VERSION"
+            echo "[OK] 用户态已更新至: ${USERLAND_TAG}"
+        fi
+        if [[ "$do_kernel" -eq 1 ]]; then
+            cmd_kernel_install
+        fi
+    fi
+
+    if [[ "$was_active" -eq 1 ]]; then
+        systemctl start "${SERVICE_NAME}"
+    fi
+}
+
+cmd_uninstall() {
+    require_root
+    load_config
+    local purge=0 restore_k=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --purge)          purge=1; shift ;;
+            --restore-kernel) restore_k=1; shift ;;
+            *)                echo "[错误] 未知参数: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    echo ">>> 正在停止并移除 ${SERVICE_NAME}..."
+    systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+    systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${SERVICE_NAME}"
+    systemctl daemon-reload || true
+
+    rm -rf "${INSTALL_DIR}" /var/cache/libreelec-hades /run/libreelec-hades /var/cache/kodi-dv
+    rm -f /usr/local/bin/kodi-dv
+
+    if [[ "$purge" -eq 1 ]]; then
+        if [[ -n "${STORAGE_ROOT:-}" && -d "${STORAGE_ROOT}" ]]; then
+            rm -rf "${STORAGE_ROOT}"
+        fi
+        rm -rf "${STORAGE_DIR}" /etc/libreelec-hades
+        echo ">>> 已彻底清除配置与 Kodi 持久化目录 (${STORAGE_ROOT:-$STORAGE_DIR})。"
+    else
+        rm -rf /etc/libreelec-hades
+        echo ">>> 已保留 Kodi 持久化目录 (${STORAGE_ROOT:-$STORAGE_DIR})，如需一并删除请加 --purge。"
+    fi
+
+    if [[ "$restore_k" -eq 1 ]]; then
+        cmd_kernel_restore
+    fi
+    echo "[完成] LibreELEC 原生版已卸载。"
+}
+
+usage() {
+    cat << 'EOF'
+LibreELEC (无 Docker 原生版) 多分支管理工具
+
+用法: kodi-dv <命令> [参数]
+
+日常服务管理:
+  start | stop | restart        启动 / 停止 / 重启 Kodi 服务
+  enable | disable              开启 / 关闭开机自启
+  status                        查看服务、激活分支、内核与杜比视界驱动状态
+  logs                          实时查看运行日志 (journalctl -u libreelec-hades)
+
+多分支切换 (hades / flhs / cb1):
+  list                          查看所有已安装分支、存储路径及配套内核
+  switch <hades|flhs|cb1> [--no-reboot] [--keep-kernel] [--once]
+                                切换激活分支（若配套内核不同，自动联动切换 GRUB / 飞牛模块）
+
+媒体目录映射:
+  mount-list                    查看已映射的宿主机媒体目录
+  mount-add <宿主机目录> [路径] 新增媒体目录映射 (默认挂入 /media/<目录名>)
+  mount-rm <宿主机目录>         移除媒体目录映射
+
+更新与内核管理:
+  update [--userland-only|--kernel-only|--all] [--offline <包或目录>] [--mirror <前缀|direct>]
+  kernel-install [--variant <flhs|hades|cb1>] [--full-kernel|--safe-boot|--fnos-dv] [--offline <目录>]
+  kernel-switch-orig            保留 DV 内核但将 GRUB 默认切回原系统内核
+  kernel-restore                卸载 DV 内核/模块并完全恢复纯净原系统内核
+
+卸载:
+  uninstall [--purge] [--restore-kernel]
+EOF
+}
+
+CMD="${1:-help}"
+shift || true
+case "$CMD" in
+    _run)               cmd_run ;;
+    _post-stop)         cmd_post_stop ;;
+    start)              require_root; systemctl start "${SERVICE_NAME}" ;;
+    stop)               require_root; systemctl stop "${SERVICE_NAME}" ;;
+    restart)            require_root; systemctl restart "${SERVICE_NAME}" ;;
+    enable)             require_root; systemctl enable "${SERVICE_NAME}" ;;
+    disable)            require_root; systemctl disable "${SERVICE_NAME}" ;;
+    logs)               journalctl -u "${SERVICE_NAME}" -f "$@" ;;
+    status)             cmd_status ;;
+    list)               cmd_list ;;
+    switch)             cmd_switch "$@" ;;
+    mount-list)         cmd_mount_list ;;
+    mount-add)          cmd_mount_add "$@" ;;
+    mount-rm)           cmd_mount_rm "$@" ;;
+    update)             cmd_update "$@" ;;
+    kernel-install)     cmd_kernel_install "$@" ;;
+    kernel-restore)     cmd_kernel_restore ;;
+    kernel-switch-orig) cmd_kernel_switch_orig ;;
+    uninstall)          cmd_uninstall "$@" ;;
+    -h|--help|help)     usage ;;
+    *)                  echo "[错误] 未知命令: ${CMD}" >&2; usage >&2; exit 1 ;;
+esac
