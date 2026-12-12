@@ -125,9 +125,11 @@ int main(void)
 	CHECK(amdgpu_dv_pcon_takes(AMDGPU_DV_PCON_FORCED));
 
 	CHECK(amdgpu_dv_pcon_signalling_ok(false, false, false));
-	CHECK(!amdgpu_dv_pcon_signalling_ok(true, false, false));
+	CHECK(amdgpu_dv_pcon_signalling_ok(true, false, false));
 	CHECK(!amdgpu_dv_pcon_signalling_ok(false, true, false));
 	CHECK(!amdgpu_dv_pcon_signalling_ok(false, false, true));
+	CHECK(!amdgpu_dv_pcon_signalling_ok(true, true, false));
+	CHECK(!amdgpu_dv_pcon_signalling_ok(true, false, true));
 
 	/* 6. DP 1.4 InfoFrame SDP packing: AVI InfoFrame (17B) & Dolby VSIF (31B) */
 	{

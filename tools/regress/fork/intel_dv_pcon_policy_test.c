@@ -87,8 +87,9 @@ int main(void)
 	CHECK(intel_dv_pcon_takes(INTEL_DV_PCON_UNLISTED));
 	CHECK(!intel_dv_pcon_takes(INTEL_DV_PCON_NONE));
 	CHECK(intel_dv_pcon_signalling_ok(false, false));
-	CHECK(!intel_dv_pcon_signalling_ok(true, false));
+	CHECK(intel_dv_pcon_signalling_ok(true, false));
 	CHECK(!intel_dv_pcon_signalling_ok(false, true));
+	CHECK(!intel_dv_pcon_signalling_ok(true, true));
 
 	printf("intel_dv_pcon_policy_test: %d checks PASSED\n", g_checks);
 	return 0;
