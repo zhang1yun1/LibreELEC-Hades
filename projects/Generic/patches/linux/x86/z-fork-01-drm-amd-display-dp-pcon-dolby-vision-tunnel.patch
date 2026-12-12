@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: zhang1yun1 <zhang1yun1@gmail.com>
 Date: Thu, 10 Dec 2026 23:15:00 +0800
-Subject: [PATCH] drm/amd/display: Dolby Vision Standard tunnel through an
- active DP-to-HDMI converter
+Subject: [PATCH] drm/amd/display: Dolby Vision Standard and Low-Latency
+ tunnel through an active DP-to-HDMI converter
 
 Expose DVBRIDGE_DV_CONVERTER and amdgpu.dv_pcon on DCN SST DisplayPort
 connectors (matching i915/xe's contract for Kodi), detect active
@@ -12,12 +12,15 @@ standard DPCD dongle type, and transmit the tunnel's AVI and Dolby
 vendor InfoFrames as DP 1.4 InfoFrame SDPs via VPG GSP3 and GSP6 while
 suppressing DSC and VSC SDP colorimetry.
 
-Also ensure same-timing tunnel transitions reprogram the stream encoder
-(dc_is_stream_unchanged(), resource_is_pipe_type_changed(), and
+Support both Standard (TV-led) and Low-Latency (LLDV) Dolby Vision
+signalling over active PCONs while keeping HDMI 1.4b and HDR10-tunnel
+refused. Also ensure same-timing tunnel transitions reprogram the stream
+encoder (dc_is_stream_unchanged(), resource_is_pipe_type_changed(), and
 connectors_changed), match PCON AVI underscan / full-range framing, and
 allowlist the hardware-verified Chrontel CH7218 converter (USB-C to
 HDMI, AMD Radeon 680M / DCN 3.1.2, Xiaomi Mi TV, 4K23.976 and 4K60,
-including Kodi DV menus and HEVC Profile 7 FEL playback).
+including Kodi DV menus and HEVC Profile 7 FEL playback; AMD Radeon
+780M + Sony LLDV TV).
 ---
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
 index c6d44a7..b567793 100644
@@ -562,7 +565,7 @@ new file mode 100644
 index 0000000..bc47e57
 --- /dev/null
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,258 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * Hades: policy and DisplayPort 1.4 InfoFrame SDP packing for the Dolby Vision
@@ -771,11 +774,12 @@ index 0000000..bc47e57
 +	return v != AMDGPU_DV_PCON_NONE;
 +}
 +
-+/* Only Standard Dolby Vision (with optional BT.2020 in AVI) goes through a PCON. */
++/* Standard and Low-Latency Dolby Vision go through a PCON (not HDMI 1.4b or HDR10-tunnel). */
 +static inline bool amdgpu_dv_pcon_signalling_ok(bool low_latency, bool hdmi14b,
 +						bool hdr10t)
 +{
-+	return !low_latency && !hdmi14b && !hdr10t;
++	(void)low_latency;
++	return !hdmi14b && !hdr10t;
 +}
 +
 +/*
@@ -865,7 +869,7 @@ index 28b0604..9ad4752 100644
 +							  dm_state->dvbridge_dv_hdmi14b,
 +							  dm_state->dvbridge_hdr10t)) {
 +				len += scnprintf(buf + len, size - len,
-+						 "%sa DisplayPort to HDMI converter (%s) takes Standard Dolby Vision only (not Low-Latency, HDMI 1.4b or HDR over the tunnel)",
++						 "%sa DisplayPort to HDMI converter (%s) takes Standard or Low-Latency Dolby Vision only (not HDMI 1.4b or HDR over the tunnel)",
 +						 len ? "; " : "",
 +						 amdgpu_dv_pcon_verdict_name(aconn->dvbridge_dv_converter));
 +			} else {

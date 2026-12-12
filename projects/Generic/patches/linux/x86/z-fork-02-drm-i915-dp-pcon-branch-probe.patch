@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: zhang1yun1 <zhang1yun1@gmail.com>
 Date: Thu, 10 Dec 2026 23:20:00 +0800
-Subject: [PATCH] drm/i915/dp: support misreporting DP-to-HDMI PCONs and hotplug
- retrain
+Subject: [PATCH] drm/i915/dp: support misreporting DP-to-HDMI PCONs,
+ Low-Latency DV, and hotplug retrain
 
 Some active DisplayPort-to-HDMI protocol converters (for example
 Chrontel CH7218) leave DP_DOWNSTREAMPORT_PRESENT bit 0 clear in DPCD
@@ -23,12 +23,30 @@ tunnel is present, and list the verified Chrontel CH7218 converter in
 intel_dv_pcon_converters[]. Native DP monitors and FRL links remain
 rejected.
 
+Also expose DVBRIDGE_DV_LOW_LATENCY_LAB on PCON-capable DisplayPort
+connectors, allow Low-Latency Dolby Vision in intel_dv_pcon_signalling_ok()
+and intel_digital_connector_atomic_set_property(), and populate the LLDV
+AVI InfoFrame and Dolby VSIF in intel_dp_pcon_dv_compute_config().
+
 Also schedule a settled link retrain in intel_ddi_hotplug() when an
 HDMI sink behind an active DP-to-HDMI PCON reconnects on long HPD
 (for example after TV standby or input switching), since the upstream
 DP link to the PCON can stay locked while the downstream HDMI TMDS/SCDC
 link was reset.
 ---
+diff --git a/drivers/gpu/drm/i915/display/intel_atomic.c b/drivers/gpu/drm/i915/display/intel_atomic.c
+--- a/drivers/gpu/drm/i915/display/intel_atomic.c
++++ b/drivers/gpu/drm/i915/display/intel_atomic.c
+@@ -149,7 +149,8 @@ int intel_digital_connector_atomic_set_property(struct drm_connector *connector,
+ 	/* Hades: Low-Latency over the tunnel (drm_dvbridge_ll.h) */
+ 	if (to_intel_connector(connector)->dv_lab_ll_property &&
+ 	    property == to_intel_connector(connector)->dv_lab_ll_property) {
+-		if (val > 1 || connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
++		if (val > 1 || (connector->connector_type != DRM_MODE_CONNECTOR_HDMIA &&
++				connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort))
+ 			return -EINVAL;
+ 		if (val && !display->params.enable_dv_lab)
+ 			return -EOPNOTSUPP;
 diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
 index c57012e..bccc22b 100644
 --- a/drivers/gpu/drm/i915/display/intel_ddi.c
@@ -76,7 +94,15 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/disp
 index 12f3fa0..4220de6 100644
 --- a/drivers/gpu/drm/i915/display/intel_dp.c
 +++ b/drivers/gpu/drm/i915/display/intel_dp.c
-@@ -3707,26 +3707,69 @@ static bool intel_dp_pcon_dv_on_board(struct intel_dp *intel_dp)
+@@ -46,6 +46,7 @@
+ #include <drm/display/drm_hdmi_helper.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_crtc.h>
++#include <drm/drm_dvbridge_ll.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_fixed.h>
+ #include <drm/drm_print.h>
+@@ -3707,26 +3708,69 @@ static bool intel_dp_pcon_dv_on_board(struct intel_dp *intel_dp)
  	return intel_bios_encoder_supports_hdmi(dp_to_dig_port(intel_dp)->base.devdata);
  }
  
@@ -154,7 +180,7 @@ index 12f3fa0..4220de6 100644
  }
  
  static const struct intel_dv_pcon_board *intel_dp_pcon_dv_board(void)
-@@ -3755,15 +3798,17 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
+@@ -3755,15 +3799,17 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
  {
  	struct intel_display *display = to_intel_display(intel_dp);
  	struct intel_connector *connector = intel_dp->attached_connector;
@@ -175,6 +201,44 @@ index 12f3fa0..4220de6 100644
  	if (verdict != connector->dv_converter) {
  		drm_object_property_set_value(&connector->base.base,
  					      connector->dv_converter_property, verdict);
+@@ -3811,6 +3857,12 @@ static void intel_dp_pcon_dv_add_properties(struct intel_dp *intel_dp,
+ 	if (!connector->dv_lab_property)
+ 		return;
+ 	drm_object_attach_property(&_connector->base, connector->dv_lab_property, 0);
++	connector->dv_lab_ll_property = drm_property_create_bool(display->drm,
++								 DRM_MODE_PROP_ATOMIC,
++								 "DVBRIDGE_DV_LOW_LATENCY_LAB");
++	if (connector->dv_lab_ll_property)
++		drm_object_attach_property(&_connector->base,
++					   connector->dv_lab_ll_property, 0);
+ 
+ 	connector->dv_converter_property =
+ 		drm_property_create_enum(display->drm, DRM_MODE_PROP_IMMUTABLE,
+@@ -3865,7 +3917,7 @@ static int intel_dp_pcon_dv_compute_config(struct intel_dp *intel_dp,
+ 		.requested = true,
+ 		.lab_enabled = display->params.enable_dv_lab &&
+ 			intel_dv_lab_platform_supported(DISPLAY_VER(display)),
+-		.sink_standard = drm_dvbridge_sink_takes(sink, false),
++		.sink_standard = drm_dvbridge_sink_takes(sink, dcs->dv_lab_low_latency),
+ 		.sink_2160p60 = sink->p60,
+ 		.hdmi = intel_dp_has_hdmi_sink(intel_dp) &&
+ 			connector->base.display_info.has_hdmi_infoframe,
+@@ -3922,11 +3974,15 @@ static int intel_dp_pcon_dv_compute_config(struct intel_dp *intel_dp,
+ 					   HDMI_QUANTIZATION_RANGE_FULL);
+ 	drm_hdmi_avi_infoframe_content_type(avi, conn_state);
+ 	drm_dvbridge_tunnel_avi(avi, vic);
++	if (dcs->dv_lab_low_latency)
++		drm_dvbridge_ll_avi(avi);
+ 	ret = hdmi_avi_infoframe_check(avi);
+ 	if (ret)
+ 		return ret;
+ 
+ 	drm_dvbridge_tunnel_vsif(dv);
++	if (dcs->dv_lab_low_latency)
++		drm_dvbridge_ll_vsif(dv);
+ 	ret = hdmi_dolby_vendor_infoframe_check(dv);
+ 	if (ret)
+ 		return ret;
 diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.c b/drivers/gpu/drm/i915/display/intel_dp_link_training.c
 index ac1aff6..b0d3a53 100644
 --- a/drivers/gpu/drm/i915/display/intel_dp_link_training.c
@@ -277,3 +341,17 @@ index 0cce1d6..a1e5100 100644
  /*
   * What the connector says of the converter behind it, from what detect found. route: the sink is
   * an HDMI sink behind a DisplayPort branch device of the HDMI type, and that converter cannot go
+@@ -222,10 +250,11 @@ static inline bool intel_dv_pcon_takes(enum intel_dv_pcon_verdict v)
+ 	return v != INTEL_DV_PCON_NONE;
+ }
+ 
+-/* Low-Latency and the HDMI 1.4b signalling were not seen through a converter: never asked for there */
++/* Standard and Low-Latency Dolby Vision go through a PCON; HDMI 1.4b signalling is not used there */
+ static inline bool intel_dv_pcon_signalling_ok(bool low_latency, bool hdmi14b)
+ {
+-	return !low_latency && !hdmi14b;
++	(void)low_latency;
++	return !hdmi14b;
+ }
+ 
+ #endif
