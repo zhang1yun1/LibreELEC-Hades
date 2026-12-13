@@ -1,19 +1,30 @@
 #!/bin/sh
 
 # SPDX-License-Identifier: GPL-2.0-only
-# Work around cold-boot black screen on FLAVA3 HDMI 2.0 (FRL rate 0) sinks
-# that fail to lock when the first modeset jumps straight into 4K60 TMDS
-# (>340 MHz scrambling). Briefly set 1080p@60 (148.5 MHz, no scrambling)
-# once per boot so the sink/FLAVA3 make a clean scramble 0 -> 1 transition
-# when fbcon/Kodi restores 4K60.
+# Work around cold-boot black screen on FLAVA3 (both HDMI 2.0 TMDS 594 MHz
+# scrambling and HDMI 2.1 FRL 4K60 where the first modeset after GPU POST can
+# hit DCN OTG underflow / fail sink lock). Briefly set 1080p@60 (148.5 MHz
+# TMDS) once per boot before Kodi starts so FLAVA3 and DCN OTG make a clean
+# 1080p@60 -> 4K60 transition.
 
 STAMP=/run/ps5-hdmi-kick.done
 [ -e "${STAMP}" ] && exit 0
-: >"${STAMP}"
 
-[ -r /sys/module/hdmi/parameters/frl_rate ] || exit 0
-frl_rate=$(cat /sys/module/hdmi/parameters/frl_rate 2>/dev/null || echo "")
-[ "${frl_rate}" = "0" ] || exit 0
+# Only needed on FLAVA3; VERDE does not exhibit this cold-boot issue.
+dmesg | grep -q 'HDMI IC Type \[FLAVA3\]' || exit 0
+
+# Wait briefly for amdgpu DP-1 connector and initial modeset if still probing.
+waited=0
+while [ "${waited}" -lt 20 ]; do
+  if [ -r /sys/class/drm/card0-DP-1/status ] &&
+     [ -r /sys/module/hdmi/parameters/recovery_status ]; then
+    break
+  fi
+  usleep 250000
+  waited=$((waited + 1))
+done
+
+: >"${STAMP}"
 
 [ -r /sys/class/drm/card0-DP-1/status ] || exit 0
 [ "$(cat /sys/class/drm/card0-DP-1/status 2>/dev/null)" = "connected" ] || exit 0
@@ -27,11 +38,13 @@ case "${status}" in
     ;;
 esac
 
+frl_rate=$(cat /sys/module/hdmi/parameters/frl_rate 2>/dev/null || echo "?")
 conn_id=$(kmsprint -l 2>/dev/null | sed -n 's/^Connector [0-9]* (\([0-9]*\)) DP-1 (connected).*/\1/p' | head -n 1)
 crtc_id=$(kmsprint -l 2>/dev/null | sed -n 's/^Crtc 0 (\([0-9]*\)).*/\1/p' | head -n 1)
 [ -n "${conn_id}" ] || conn_id=86
 [ -n "${crtc_id}" ] || crtc_id=78
 
-(sleep 2) | modetest -M amdgpu -s "${conn_id}@${crtc_id}:1920x1080-60" >/dev/null 2>&1 || true
-sleep 1
+echo "ps5-hdmi-kick: FLAVA3 cold-boot kick (frl_rate=${frl_rate}, ${conn_id}@${crtc_id}: 1080p60 -> 4K60)" >/dev/kmsg 2>/dev/null || true
+(sleep 3) | modetest -M amdgpu -s "${conn_id}@${crtc_id}:1920x1080-60" >/dev/null 2>&1 || true
+sleep 2
 exit 0
