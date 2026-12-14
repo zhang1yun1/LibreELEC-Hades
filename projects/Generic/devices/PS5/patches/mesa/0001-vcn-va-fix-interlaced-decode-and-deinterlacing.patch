@@ -1,0 +1,201 @@
+From c9d70c516501fed655f8a6846255f1ef178dffba Mon Sep 17 00:00:00 2001
+From: aguan <aguan@local>
+Date: Mon, 14 Dec 2026 14:45:46 +0800
+Subject: [PATCH] amd/vcn, frontend/va: fix interlaced decode target offsets
+ and VPP deinterlacing
+
+---
+ src/amd/common/ac_uvd_dec.c                   |  2 +
+ src/amd/common/ac_vcn_dec.c                   |  4 +-
+ src/gallium/auxiliary/vl/vl_deint_filter_cs.c | 61 ++-----------------
+ src/gallium/frontends/va/postproc.c           | 39 ++++++------
+ 4 files changed, 33 insertions(+), 73 deletions(-)
+
+diff --git a/src/amd/common/ac_uvd_dec.c b/src/amd/common/ac_uvd_dec.c
+index 6e3df40..496e297 100644
+--- a/src/amd/common/ac_uvd_dec.c
++++ b/src/amd/common/ac_uvd_dec.c
+@@ -618,6 +618,8 @@ uvd_build_decode_cmd(struct ac_video_dec *decoder, struct ac_video_dec_decode_cm
+       uvd_msg_apply_tiling_gfx6(msg, dec, surf_y, surf_uv);
+    }
+ 
++   msg->body.decode.dt_luma_bottom_offset = msg->body.decode.dt_luma_top_offset;
++   msg->body.decode.dt_chroma_bottom_offset = msg->body.decode.dt_chroma_top_offset;
+    msg->body.decode.dt_pitch = dt_pitch;
+ 
+    if (dec->family >= CHIP_STONEY)
+diff --git a/src/amd/common/ac_vcn_dec.c b/src/amd/common/ac_vcn_dec.c
+index 83f0306..79cddd7 100644
+--- a/src/amd/common/ac_vcn_dec.c
++++ b/src/amd/common/ac_vcn_dec.c
+@@ -1962,6 +1962,8 @@ vcn_build_decode_cmd(struct ac_video_dec *decoder, struct ac_video_dec_decode_cm
+    decode->dt_luma_top_offset = cmd->decode_surface.planes[0].surf->tile_swizzle << 8;
+    decode->dt_chroma_top_offset = (cmd->decode_surface.planes[1].va - cmd->decode_surface.planes[0].va) |
+                                   (cmd->decode_surface.planes[1].surf->tile_swizzle << 8);
++   decode->dt_luma_bottom_offset = decode->dt_luma_top_offset;
++   decode->dt_chroma_bottom_offset = decode->dt_chroma_top_offset;
+    decode->mif_wrc_en = dec->vcn_version >= VCN_3_0_0;
+ 
+    struct cmd_buffer cmd_buf = {
+@@ -2260,7 +2262,7 @@ ac_vcn_dec_dpb_size(const struct radeon_info *info, struct ac_video_dec_session_
+    unsigned dpb_alignment = ac_vcn_dec_dpb_alignment(info, param);
+ 
+    /* aligned size of a single frame */
+-   unsigned image_size = align(width, dpb_alignment) * align(height, dpb_alignment);
++   unsigned image_size = align(width, dpb_alignment) * align(height, MAX2(dpb_alignment, 64));
+    image_size += image_size / 2;
+    image_size = align(image_size, 1024);
+ 
+diff --git a/src/gallium/auxiliary/vl/vl_deint_filter_cs.c b/src/gallium/auxiliary/vl/vl_deint_filter_cs.c
+index aa94386..45d465b 100644
+--- a/src/gallium/auxiliary/vl/vl_deint_filter_cs.c
++++ b/src/gallium/auxiliary/vl/vl_deint_filter_cs.c
+@@ -48,10 +48,7 @@ create_deint_shader(struct vl_deint_filter *filter, unsigned field)
+       BITSET_SET(b.shader->info.samplers_used, i);
+    }
+ 
+-   nir_variable *sampler_prevprev = samplers[0];
+-   nir_variable *sampler_prev = samplers[1];
+    nir_variable *sampler_cur = samplers[2];
+-   nir_variable *sampler_next = samplers[3];
+ 
+    nir_variable *image = nir_variable_create(b.shader, nir_var_image, image_type, "image");
+    image->data.binding = 0;
+@@ -69,59 +66,13 @@ create_deint_shader(struct vl_deint_filter *filter, unsigned field)
+       nir_def *color = texture(&b, pos, sampler_cur);
+       image_store(&b, ipos, color, image);
+    } nir_push_else(&b, if_curr_field); {
+-      /* Interpolate other field */
+-      nir_def *diffx, *diffy, *weave, *linear;
++      /* Linearly interpolate missing field from adjacent current-field rows (y-1 and y+1) */
+       nir_def *pos = nir_u2f32(&b, ipos);
+-      nir_def *top = nir_fadd(&b, pos, nir_imm_vec2(&b, 0.0f, field ? 0.5f : -0.5f));
+-      nir_def *bot = nir_fadd(&b, pos, nir_imm_vec2(&b, 0.0f, field ? 1.5f : 0.5f));
+-
+-      if (field) {
+-         /* Interpolating top field -> current field is a bottom field */
+-         /* cur vs prev2 */
+-         nir_def *ta = texture(&b, bot, sampler_cur);
+-         nir_def *tb = texture(&b, bot, sampler_prevprev);
+-         diffx = nir_fadd(&b, ta, nir_fneg(&b, tb));
+-
+-         /* prev vs next */
+-         ta = texture(&b, top, sampler_prev);
+-         tb = texture(&b, top, sampler_next);
+-         diffy = nir_fadd(&b, ta, nir_fneg(&b, tb));
+-
+-         /* Weave with prev top field */
+-         top = nir_fadd(&b, top, nir_imm_vec2(&b, 0.5f, 0.0f));
+-         weave = texture(&b, top, sampler_prev);
+-         /* Get linear interpolation from current bottom field */
+-         bot = nir_fadd(&b, bot, nir_imm_vec2(&b, 0.5f, 0.0f));
+-         linear = texture(&b, bot, sampler_cur);
+-      } else {
+-         /* Interpolating bottom field -> current field is a top field */
+-         /* cur vs prev2 */
+-         nir_def *ta = texture(&b, top, sampler_cur);
+-         nir_def *tb = texture(&b, top, sampler_prevprev);
+-         diffx = nir_fadd(&b, ta, nir_fneg(&b, tb));
+-
+-         /* prev vs next */
+-         ta = texture(&b, bot, sampler_prev);
+-         tb = texture(&b, bot, sampler_next);
+-         diffy = nir_fadd(&b, ta, nir_fneg(&b, tb));
+-
+-         /* Weave with prev bottom field */
+-         bot = nir_fadd(&b, bot, nir_imm_vec2(&b, 0.5f, 0.0f));
+-         weave = texture(&b, bot, sampler_prev);
+-         /* Get linear interpolation from current top field */
+-         top = nir_fadd(&b, top, nir_imm_vec2(&b, 0.5f, 0.0f));
+-         linear = texture(&b, top, sampler_cur);
+-      }
+-
+-      /* Absolute maximum of differences */
+-      nir_def *diff = nir_fmax(&b, nir_fabs(&b, diffx), nir_fabs(&b, diffy));
+-
+-      /* Mix between weave and linear
+-       * fully weave if diff < 6 (0.02353), fully interpolate if diff > 14 (0.05490)
+-       */
+-      diff = nir_fadd_imm(&b, diff, -0.02353f);
+-      diff = nir_fmul_imm(&b, diff, 31.8750f);
+-      nir_def *color = nir_flrp(&b, weave, linear, nir_fsat(&b, diff));
++      nir_def *pos_above = nir_fadd(&b, pos, nir_imm_vec2(&b, 0.5f, -0.5f));
++      nir_def *pos_below = nir_fadd(&b, pos, nir_imm_vec2(&b, 0.5f, 1.5f));
++      nir_def *c_above = texture(&b, pos_above, sampler_cur);
++      nir_def *c_below = texture(&b, pos_below, sampler_cur);
++      nir_def *color = nir_fmul_imm(&b, nir_fadd(&b, c_above, c_below), 0.5f);
+       image_store(&b, ipos, color, image);
+    }
+    nir_pop_if(&b, if_curr_field);
+diff --git a/src/gallium/frontends/va/postproc.c b/src/gallium/frontends/va/postproc.c
+index 112dee4..fb41b15 100644
+--- a/src/gallium/frontends/va/postproc.c
++++ b/src/gallium/frontends/va/postproc.c
+@@ -324,18 +324,23 @@ vlVaApplyDeint(vlVaDriver *drv, vlVaContext *context,
+                struct pipe_video_buffer *current,
+                unsigned field)
+ {
+-   vlVaSurface *prevprev, *prev, *next;
+-
+-   if (param->num_forward_references < 2 ||
+-       param->num_backward_references < 1)
+-      return current;
+-
+-   prevprev = handle_table_get(drv->htab, param->forward_references[1]);
+-   prev = handle_table_get(drv->htab, param->forward_references[0]);
+-   next = handle_table_get(drv->htab, param->backward_references[0]);
+-
+-   if (!prevprev || !prev || !next)
+-      return current;
++   struct pipe_video_buffer *prevprev_buf = current;
++   struct pipe_video_buffer *prev_buf = current;
++   struct pipe_video_buffer *next_buf = current;
++
++   if (param->num_forward_references >= 2 &&
++       param->num_backward_references >= 1) {
++      vlVaSurface *prevprev = handle_table_get(drv->htab, param->forward_references[1]);
++      vlVaSurface *prev = handle_table_get(drv->htab, param->forward_references[0]);
++      vlVaSurface *next = handle_table_get(drv->htab, param->backward_references[0]);
++
++      if (prevprev && prev && next &&
++          prevprev->buffer && prev->buffer && next->buffer) {
++         prevprev_buf = prevprev->buffer;
++         prev_buf = prev->buffer;
++         next_buf = next->buffer;
++      }
++   }
+ 
+    if (context->deint && (context->deint->video_width != current->width ||
+        context->deint->video_height != current->height ||
+@@ -355,12 +360,12 @@ vlVaApplyDeint(vlVaDriver *drv, vlVaContext *context,
+       }
+    }
+ 
+-   if (!vl_deint_filter_check_buffers(context->deint, prevprev->buffer,
+-                                      prev->buffer, current, next->buffer))
++   if (!vl_deint_filter_check_buffers(context->deint, prevprev_buf,
++                                      prev_buf, current, next_buf))
+       return current;
+ 
+-   vl_deint_filter_render(context->deint, prevprev->buffer, prev->buffer,
+-                          current, next->buffer, field);
++   vl_deint_filter_render(context->deint, prevprev_buf, prev_buf,
++                          current, next_buf, field);
+ 
+    return context->deint->video_buffer;
+ }
+@@ -453,10 +458,10 @@ vlVaHandleVAProcPipelineParameterBufferType(vlVaDriver *drv, vlVaContext *contex
+       case VAProcFilterDeinterlacing: {
+          VAProcFilterParameterBufferDeinterlacing *deint = buf->data;
+          switch (deint->algorithm) {
+-         case VAProcDeinterlacingBob:
+          case VAProcDeinterlacingWeave:
+             break;
+ 
++         case VAProcDeinterlacingBob:
+          case VAProcDeinterlacingMotionAdaptive:
+             src = vlVaApplyDeint(drv, context, param, src,
+                                  !!(deint->flags & VA_DEINTERLACING_BOTTOM_FIELD));
+-- 
+2.47.3
+
