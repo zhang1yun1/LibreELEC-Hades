@@ -553,7 +553,7 @@ index fb85df351..053f67906 100755
 +		memcpy(payload, frame + 4, payload_len);
 +		/* Second vendor InfoFrame slot (0x72c0 HB0..2, 0x72c4 PB1..28), shared with ALLM. */
 +		i2c_mask(0x7206, 0x80, 0x80);
-+		i2c_mask(0x7203, 0x00, 0x04);
++		i2c_mask(0x7203, 0x00, 0x05);
 +		i2c_mask(0x7203, 0x80, 0x80);
 +		i2c_mask(0x7214, 0x10, 0x10);
 +		i2c_begin_block();
