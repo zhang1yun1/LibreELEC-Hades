@@ -546,13 +546,14 @@ new file mode 100644
 index 000000000..acfbaf873
 --- /dev/null
 +++ b/arch/x86/platform/ps5/ps5.c
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,56 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/module.h>
 +#include <linux/ps5.h>
 +
 +#include <asm/apic.h>
++#include <asm/cpufeature.h>
 +#include <asm/i8259.h>
 +#include <asm/reboot.h>
 +#include <asm/setup.h>
@@ -573,6 +574,8 @@ index 000000000..acfbaf873
 +
 +static unsigned long __init ps5_calibrate_tsc(void)
 +{
++	setup_force_cpu_cap(X86_FEATURE_TSC_KNOWN_FREQ);
++	setup_force_cpu_cap(X86_FEATURE_TSC_RELIABLE);
 +	return PS5_DEFAULT_TSC_FREQ / 1000;
 +}
 +

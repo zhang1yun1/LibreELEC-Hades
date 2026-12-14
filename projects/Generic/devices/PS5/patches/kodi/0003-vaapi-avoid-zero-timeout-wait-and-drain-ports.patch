@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Mon, 14 Dec 2026 10:25:00 +0800
+Subject: [PATCH] VAAPI: skip 0ms condvar wait in COutput::Process and drain
+ ports in CDecoder::Decode
+
+COutput::Process() sets m_extTimeout = 0ms on every state machine transition
+(NEWFRAME, RETURNPIC, IDLE->WORK, WORK->STEP1/OUTPUT, STEP1->STEP2->IDLE)
+after already checking ReceiveOutMessage() on both ports. Calling
+m_outMsgEvent.Wait(0ms) invokes condition_variable_any::wait_for(0ms) ->
+futex_wait in the kernel on each transition (8 times per frame), stalling
+Vaapi-Output whenever timers are tick-quantized and starving CRenderManager
+at 4K60 (300 Hz / 8 transitions = 37.5 fps -> DROP_BUFFER_LEVEL B-frame
+dropping). Skip m_outMsgEvent.Wait() when m_extTimeout == 0ms so immediate
+TIMEOUT state transitions execute without a futex syscall.
+
+Also continue the message loop in CDecoder::Decode() after consuming a STATS
+message so any PICTURE already queued on m_dataPort is delivered before
+blocking on m_inMsgEvent.Wait(2000ms).
+---
+ xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 1111111..2222222 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -1302,6 +1302,7 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
+         return CDVDVideoCodec::VC_PICTURE;
+       }
+       msg->Release();
++      continue;
+     }
+     else if (m_vaapiOutput.m_controlPort.ReceiveInMessage(&msg))
+     {
+@@ -1309,10 +1310,11 @@ CDVDVideoCodec::VCReturn CDecoder::Decode(AVCodecContext* avctx, AVFrame* pFrame
+       {
+         msg->Release();
+         m_bufferStats.Get(decoded, processed, render, vpp);
+-        if (!drain && decoded < 2 && processed < 3)
++        if (!drain && decoded < 2 && processed < 3 && m_videoSurfaces.HasFree())
+         {
+           return CDVDVideoCodec::VC_BUFFER;
+         }
++        continue;
+       }
+       else
+       {
+@@ -2300,7 +2302,7 @@ void COutput::Process()
+     }
+ 
+     // wait for message
+-    else if (m_outMsgEvent.Wait(m_extTimeout))
++    else if (m_extTimeout > 0ms && m_outMsgEvent.Wait(m_extTimeout))
+     {
+       continue;
+     }
+-- 
+2.47.3
