@@ -1,0 +1,70 @@
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Subject: [PATCH] ps5-hdmi: enable VERDE 4K60 FRL by default and allow 12-bit 4:2:2 for HLG
+
+1. Enable verde_frl_4k60 by default so VERDE PS5 consoles connected to
+   HDMI 2.1 AVRs/projectors drive 4K60 over FRL without dropping HPD on
+   594 MHz TMDS, and allow 8-bit 4K60 FRL when verde_frl_4k60 is enabled.
+2. Extend dm_ps5_set_hdr_timing() to also convert HLG (BT.2100) streams
+   to 12-bit YCbCr 4:2:2, and avoid skipping 4:2:2 when VERDE caps
+   594 MHz TMDS RGB (e.g. 4K50) to 8 bpc.
+
+Signed-off-by: zhang1yun1 <zhang1yun1@gmail.com>
+---
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -90,9 +90,9 @@
+ static bool verde_frl = true;
+ module_param(verde_frl, bool, 0644);
+ MODULE_PARM_DESC(verde_frl, "VERDE: FRL for 4K100/120 (and 4K60 when verde_frl_4k60=1) (default on)");
+-static bool verde_frl_4k60;
++static bool verde_frl_4k60 = true;
+ module_param(verde_frl_4k60, bool, 0644);
+-MODULE_PARM_DESC(verde_frl_4k60, "VERDE: allow FRL for 4K60 instead of TMDS (default off, preserving 4K60 HDMI audio)");
++MODULE_PARM_DESC(verde_frl_4k60, "VERDE: allow FRL for 4K60 instead of TMDS on HDMI 2.1 sinks (default on)");
+ static bool verde_extended_modes = true;
+ module_param(verde_extended_modes, bool, 0644);
+ MODULE_PARM_DESC(verde_extended_modes, "VERDE: allow extended CTA modes (23.976/24/25/30/50/100 Hz) and sink 1440p over TMDS (default on)");
+@@ -3037,7 +3037,9 @@
+ 			(info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_30 ? BIT(10) : 0) |
+ 			(info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_36 ? BIT(12) : 0),
+ 		.enabled = backend_frl || allow_tmds_420 || verde_tmds_4k60,
+-		.prefer_frl_4k60_8bit = hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 &&
++		.prefer_frl_4k60_8bit = (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3 ||
++					 (hdmi_ic_type == HDMI_IC_TYPE_VERDE &&
++					  READ_ONCE(verde_frl_4k60))) &&
+ 					READ_ONCE(frl_4k60_8bit),
+ 		.prefer_tmds_4k60_420 = allow_tmds_420,
+ 	};
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -1025,8 +1025,18 @@
+ 	if (!dm_ps5_is_hdmi_connector(state->connector) ||
+ 	    !isHdmiHdrSupported() || !state->hdr_output_metadata ||
+ 	    !isHdmiSink422(info) ||
+-	    timing->pixel_encoding != PIXEL_ENCODING_RGB ||
+-	    timing->display_color_depth < COLOR_DEPTH_121212)
++	    timing->pixel_encoding != PIXEL_ENCODING_RGB)
++		return;
++	/*
++	 * On VERDE, ps5_hdmi_bpc_limit() caps 594 MHz TMDS RGB (e.g. 4K50) to
++	 * 8 bpc, but 12 bpc YCbCr 4:2:2 uses the same TMDS clock as 8 bpc RGB.
++	 */
++	if (timing->display_color_depth < COLOR_DEPTH_121212 &&
++	    !(state->max_requested_bpc >= 10 &&
++	      mode->clock <= (info->max_tmds_clock ?: 165000) &&
++	      (mode->clock <= 340000 ||
++	       (info->hdmi.scdc.supported &&
++		info->hdmi.scdc.scrambling.supported))))
+ 		return;
+ 	if (state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB &&
+ 	    state->colorspace != DRM_MODE_COLORIMETRY_BT2020_YCC)
+@@ -1035,7 +1045,8 @@
+ 	if (!getHdmiExtendedModes() && vic != 16 && vic != 97)
+ 		return;
+ 	if (drm_hdmi_infoframe_set_hdr_metadata(&frame, state) ||
+-	    frame.eotf != HDMI_EOTF_SMPTE_ST2084)
++	    (frame.eotf != HDMI_EOTF_SMPTE_ST2084 &&
++	     frame.eotf != HDMI_EOTF_BT_2100_HLG))
+ 		return;
+ 
+ 	/* 12 bpc YCbCr422 uses the same TMDS clock as 8 bpc RGB. */

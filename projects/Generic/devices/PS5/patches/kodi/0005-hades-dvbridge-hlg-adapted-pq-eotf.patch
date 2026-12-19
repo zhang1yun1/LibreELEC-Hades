@@ -1,0 +1,40 @@
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Subject: [PATCH] DVBridgeGLES: signal PQ EOTF when HLG is tone-mapped to HDR10
+
+When HDR dynamic tone mapping (hadesdtmhdr) adapts an HLG stream to a
+display peak, dvbridge_display_mapping() renders the output in PQ /
+BT.2020, but ConversionOutputAdapted() left picture.color_transfer as
+AVCOL_TRC_ARIB_STD_B67. That caused HDMI HDR_OUTPUT_METADATA to signal
+HLG EOTF for a PQ-encoded frame, resulting in dim output on the display.
+
+Update ConversionOutputAdapted() to explicitly mark the adapted output as
+PQ / BT.2020 / HDR10 and emit target peak mastering luminance for HLG
+inputs as well.
+
+Signed-off-by: zhang1yun1 <zhang1yun1@gmail.com>
+---
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -3242,6 +3242,13 @@
+   if (!mapping.enabled || mapping.target != DVBRIDGE_HDR10_TARGET_HDR10 || !(mapping.peak > 0))
+     return false;
+   output.SetParams(picture);
++  // dvbridge_display_mapping() always renders HDR10 targets in PQ / BT.2020 (including HLG inputs).
++  const bool hlg = picture.color_transfer == AVCOL_TRC_ARIB_STD_B67;
++  output.color_transfer = AVCOL_TRC_SMPTE2084;
++  output.color_primaries = AVCOL_PRI_BT2020;
++  output.color_space = AVCOL_SPC_BT2020_NCL;
++  output.colorBits = 10;
++  output.hdrType = StreamHdrType::HDR_TYPE_HDR10;
+   output.hdr10PlusVsif.reset();
+   const double mdl = picture.hasDisplayMetadata && picture.displayMetadata.has_luminance &&
+                              picture.displayMetadata.max_luminance.den
+@@ -3251,7 +3258,7 @@
+   // (the peak the curve maps from, as libplacebo takes it: the mastering display's, else MaxCLL)
+   const double from = mdl > 0 ? mdl : cll;
+   const double peak = mapping.peak;
+-  if (from > peak)
++  if (from > peak || hlg)
+   {
+     output.hasDisplayMetadata = true;
+     output.displayMetadata.has_luminance = 1;
