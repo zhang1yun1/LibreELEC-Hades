@@ -921,11 +921,41 @@ wait_update() {
   return 0
 }
 
+# PlayStation 5 (kexec.sh): PS5 Linux loaders boot /flash/bzImage rather than
+# /flash/KERNEL, so mirror the updated KERNEL onto bzImage atomically.
+ps5_update() {
+  local src="$BOOT_ROOT/KERNEL" dst="$BOOT_ROOT/bzImage" was
+  [ -f "$BOOT_ROOT/kexec.sh" ] && [ -f "$dst" ] && [ -f "$src" ] || return 0
+  same "$src" "$dst" && return 0
+
+  was=$(flash_is)
+  if [ "$was" = ro ] && ! mount -o remount,rw "$BOOT_ROOT"; then
+    say "PS5: bzImage is left as it is: the boot partition could not be made writable"
+    return 0
+  fi
+  rm -f "$dst.new"
+  if cp "$src" "$dst.new" && sync "$dst.new" && same "$dst.new" "$src" &&
+     mv -f "$dst.new" "$dst" && sync "$dst" "$BOOT_ROOT" && same "$dst" "$src"; then
+    say "PS5: bzImage synced from KERNEL"
+  elif same "$dst" "$src"; then
+    say "PS5: bzImage synced from KERNEL, but it could not all be written through"
+  else
+    rm -f "$dst.new"
+    say "PS5: bzImage could not be replaced: it is the one of before"
+  fi
+  sync
+  if [ "$was" = ro ] && ! mount -o remount,ro "$BOOT_ROOT"; then
+    say "the boot partition could not be made read-only again"
+  fi
+  return 0
+}
+
 efi_update
 sb_update
 theme_update
 menu_update
 dma_update
 wait_update
+ps5_update
 once_update
 exit 0
