@@ -40,18 +40,103 @@ BUILD_ROOT="${BUILD_ROOT:-/tmp/kernel-build}"
 mkdir -p "${BUILD_ROOT}"
 cd "${BUILD_ROOT}"
 
-# 2. 下载、校验并解压内核源码 (兼容 kernel.org .tar.xz 与 GitHub tag/commit .tar.gz)
-if [[ ! -f "${TARBALL}" ]]; then
-    curl -fL --retry 5 -o "${TARBALL}.tmp" "${PKG_URL}"
-    mv "${TARBALL}.tmp" "${TARBALL}"
-fi
-if [[ -n "${PKG_SHA256}" ]]; then
-    echo "${PKG_SHA256}  ${TARBALL}" | sha256sum -c -
-fi
+# 2. 下载、校验并解压内核源码 (兼容 kernel.org .tar.xz 与 GitHub tag/commit .tar.gz，抗 HTTP 429 限流)
 SRC_DIR="linux-${PKG_VERSION}"
-rm -rf "${SRC_DIR}"
-mkdir -p "${SRC_DIR}"
-tar -xf "${TARBALL}" --strip-components=1 -C "${SRC_DIR}"
+SOURCE_READY=""
+if [[ -f "${TARBALL}" ]]; then
+    if [[ -z "${PKG_SHA256}" ]] || echo "${PKG_SHA256}  ${TARBALL}" | sha256sum -c -; then
+        SOURCE_READY="tarball"
+    else
+        echo "=== 已有源码包校验失败，删除后重新下载: ${TARBALL} ==="
+        rm -f "${TARBALL}"
+    fi
+fi
+
+if [[ -z "${SOURCE_READY}" ]]; then
+    BACKOFF_DELAYS=(15 30 45 60 60)
+    MAX_ATTEMPTS=6
+    HDR_FILE="${BUILD_ROOT}/${TARBALL}.headers"
+    for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do
+        rm -f "${TARBALL}.tmp" "${HDR_FILE}"
+        http_code="000"
+        curl_rc=0
+        http_code="$(curl -fL --no-progress-meter --retry 0 --connect-timeout 30 --max-time 300 \
+            -D "${HDR_FILE}" -o "${TARBALL}.tmp" -w '%{http_code}' "${PKG_URL}")" || curl_rc=$?
+        retry_after=""
+        if [[ -f "${HDR_FILE}" ]]; then
+            retry_after="$(awk 'tolower($1)=="retry-after:"{val=$2} END{gsub(/\r/,"",val); print val}' "${HDR_FILE}" || true)"
+            rm -f "${HDR_FILE}"
+        fi
+        if [[ "${curl_rc}" -eq 0 ]]; then
+            if [[ -z "${PKG_SHA256}" ]] || echo "${PKG_SHA256}  ${TARBALL}.tmp" | sha256sum -c -; then
+                mv "${TARBALL}.tmp" "${TARBALL}"
+                SOURCE_READY="tarball"
+                break
+            else
+                echo "=== 第 ${attempt}/${MAX_ATTEMPTS} 次下载校验失败，清理后重试 ==="
+                rm -f "${TARBALL}.tmp"
+            fi
+        else
+            rm -f "${TARBALL}.tmp"
+            echo "=== 第 ${attempt}/${MAX_ATTEMPTS} 次下载失败 (curl exit=${curl_rc}, HTTP=${http_code}) ==="
+            if [[ "${http_code}" == "404" || "${http_code}" == "410" ]]; then
+                echo "=== 远端返回 HTTP ${http_code}，停止重试下载 ==="
+                break
+            fi
+        fi
+        if (( attempt < MAX_ATTEMPTS )); then
+            delay="${BACKOFF_DELAYS[attempt-1]}"
+            if [[ "${retry_after}" =~ ^[0-9]+$ ]] && (( retry_after > delay )); then
+                delay="${retry_after}"
+            fi
+            if (( delay > 120 )); then
+                delay=120
+            fi
+            echo "=== 等待 ${delay}s 后重试 (${attempt}/${MAX_ATTEMPTS}) ==="
+            sleep "${delay}"
+        fi
+    done
+fi
+
+if [[ -z "${SOURCE_READY}" ]] && [[ "${PKG_URL}" =~ ^https://github\.com/([^/]+/[^/]+)/archive/([0-9a-f]{40})\.(tar\.gz|zip)$ ]]; then
+    gh_repo="${BASH_REMATCH[1]}"
+    gh_sha="${BASH_REMATCH[2]}"
+    GIT_URLS=()
+    if [[ "${gh_repo}" == "torvalds/linux" ]]; then
+        GIT_URLS+=("https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git")
+    fi
+    GIT_URLS+=("https://github.com/${gh_repo}.git")
+    for git_url in "${GIT_URLS[@]}"; do
+        echo "=== 归档包下载失败，回退至 Git 浅克隆: ${git_url} @ ${gh_sha} ==="
+        rm -rf "${SRC_DIR}"
+        mkdir -p "${SRC_DIR}"
+        if git -C "${SRC_DIR}" init -q \
+            && git -C "${SRC_DIR}" fetch --depth 1 --no-tags "${git_url}" "${gh_sha}" \
+            && git -C "${SRC_DIR}" checkout --detach -q FETCH_HEAD; then
+            actual_sha="$(git -C "${SRC_DIR}" rev-parse HEAD)"
+            if [[ "${actual_sha}" == "${gh_sha}" ]]; then
+                # 移除 .git，避免打补丁后 scripts/setlocalversion 给 KERNELRELEASE 追加 -dirty/+
+                rm -rf "${SRC_DIR}/.git"
+                SOURCE_READY="git"
+                echo "=== Git 浅克隆成功并已校验提交: ${actual_sha} ==="
+                break
+            fi
+            echo "=== Git 提交校验不匹配: 期望 ${gh_sha}，实际 ${actual_sha} ==="
+        fi
+        rm -rf "${SRC_DIR}"
+    done
+fi
+
+if [[ -z "${SOURCE_READY}" ]]; then
+    echo "=== [错误] 无法获取内核源码: ${PKG_URL} ==="
+    exit 1
+fi
+
+if [[ "${SOURCE_READY}" == "tarball" ]]; then
+    rm -rf "${SRC_DIR}"
+    mkdir -p "${SRC_DIR}"
+    tar -xf "${TARBALL}" --strip-components=1 -C "${SRC_DIR}"
+fi
 cd "${SRC_DIR}"
 
 KVER="$(make -s kernelversion)"
