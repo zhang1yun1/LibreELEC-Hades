@@ -387,6 +387,8 @@ jobs:
     needs: check-and-sync
     if: needs.check-and-sync.outputs.need_kernel == 'true'
     runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Maximize Runner Disk Space
         run: |
@@ -407,7 +409,7 @@ jobs:
       - name: Restore ccache
         uses: actions/cache@v4
         with:
-          path: ~/.ccache
+          path: ${{ runner.temp }}/ccache
           key: kernel-hades-dv-ccache-${{ needs.check-and-sync.outputs.kernel_hash }}
           restore-keys: |
             kernel-hades-dv-ccache-
@@ -597,6 +599,8 @@ jobs:
     needs: check-and-sync
     if: needs.check-and-sync.outputs.need_upstream_hades_kernel == 'true'
     runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Maximize Runner Disk Space
         run: |
@@ -617,7 +621,7 @@ jobs:
       - name: Restore ccache
         uses: actions/cache@v4
         with:
-          path: ~/.ccache
+          path: ${{ runner.temp }}/ccache
           key: kernel-upstream-hades-dv-ccache-${{ github.run_id }}
           restore-keys: |
             kernel-upstream-hades-dv-ccache-
