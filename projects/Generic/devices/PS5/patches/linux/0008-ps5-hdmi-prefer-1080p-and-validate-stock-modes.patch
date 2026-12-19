@@ -1,0 +1,113 @@
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Subject: [PATCH] ps5-hdmi: prefer 1080p60 by default and validate stock modes
+
+Projectors and HDMI 1.4/2.0 displays that report 4K60 or 4:2:0-only
+timings can boot to a black screen when the initial DRM/Kodi modeset
+selects 2160p60 without validating TMDS/scrambling limits, or when
+VERDE encounters 4:2:0-only modes that fall through into stock mode
+acceptance.
+
+1. In dm_ps5_set_preferred_mode(), prefer CTA VIC 16 (1920x1080@60) as
+   the default boot/desktop mode whenever valid, while keeping all
+   higher modes (4K/HDR/24p/50p/120p) exposed for playback switching or
+   explicit user selection (extended_modes=2 keeps EDID native preference).
+2. In isHdmiModeValid(), reject drm_mode_is_420_only() on VERDE (which
+   supports RGB and 4:2:2 only), and validate stock modes other than
+   1080p60 against TMDS clock / SCDC scrambling limits or a valid 4K60
+   plan.
+
+Signed-off-by: zhang1yun1 <zhang1yun1@gmail.com>
+---
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -3155,14 +3155,38 @@
+ 	if (force_1080p)
+ 		return drm_match_cea_mode(mode) == 16; /* 1080p60 */
+ 
+-	/* Native 4:2:0 needs FRL, VERDE keeps the stock check. */
+-	if (drm_mode_is_420_only(info, mode) && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)
++	/* Native 4:2:0 is supported only on FLAVA3 via a validated plan. */
++	if (drm_mode_is_420_only(info, mode)) {
++		if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
++			return false;
+ 		return ps5_hdmi_select_plan(mode, info, 10, NULL, false, 25920000,
+ 				    READ_ONCE(frl_edid_crc), PS5_HDMI_RGB, false, true,
+ 				    &plan) == PS5_HDMI_PLAN_OK;
++	}
+ 
+-	if (isHdmiModeStock(mode))
+-		return true;
++	if (isHdmiModeStock(mode)) {
++		u8 vic = drm_match_cea_mode(mode);
++		u32 max_tmds = info->max_tmds_clock ?: 165000;
++		bool scrambling = info->hdmi.scdc.supported &&
++				  info->hdmi.scdc.scrambling.supported;
++
++		/* Always allow 1080p60 (148.5 MHz) as the universal safe baseline. */
++		if (vic == 16)
++			return true;
++
++		if (mode->clock <= max_tmds &&
++		    (mode->clock <= 340000 || scrambling))
++			return true;
++
++		/* Allow 4K60 when FRL or FLAVA3 TMDS 4:2:0 fits the sink. */
++		if (vic == 97)
++			return ps5_hdmi_select_plan(mode, info, 10, NULL, false,
++					    25920000, READ_ONCE(frl_edid_crc),
++					    PS5_HDMI_RGB, false, true,
++					    &plan) == PS5_HDMI_PLAN_OK;
++
++		return false;
++	}
+ 
+ 	/* The plan supplies the required FRL rate for this converter timing. */
+ 	if (getHdmiFrlConfig(mode, 10, &config))
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -5636,13 +5636,18 @@
+ 	return a->clock > b->clock;
+ }
+ 
+-/* Prefer the largest stock mode that fits the EDID's native size. */
++/* Prefer 1080p60 (VIC 16) as the safe default boot/desktop mode while keeping
++ * all higher valid modes (4K/HDR/24p/50p/120p) available for playback switching
++ * or explicit user selection. Fall back to the largest stock mode fitting the
++ * EDID's native size only when no valid 1080p60 mode exists (e.g. 720p displays).
++ */
+ static void dm_ps5_set_preferred_mode(struct drm_connector *connector)
+ {
+-	struct drm_display_mode *mode, *best = NULL, *fit = NULL, *native = NULL;
++	struct drm_display_mode *mode, *safe_1080p = NULL;
++	struct drm_display_mode *best = NULL, *fit = NULL, *native = NULL;
+ 	bool preferred = false;
+ 
+-	if (getHdmiExtendedModes() != 1)
++	if (getHdmiExtendedModes() == 2)
+ 		return;
+ 
+ 	list_for_each_entry(mode, &connector->probed_modes, head) {
+@@ -5656,6 +5661,9 @@
+ 		if (!isHdmiModeStock(mode) ||
+ 		    amdgpu_dm_connector_mode_valid(connector, mode) != MODE_OK)
+ 			continue;
++		if (drm_match_cea_mode(mode) == 16 &&
++		    (!safe_1080p || dm_ps5_mode_larger(mode, safe_1080p)))
++			safe_1080p = mode;
+ 		if (mode->type & DRM_MODE_TYPE_PREFERRED)
+ 			preferred = true;
+ 		if (!best || dm_ps5_mode_larger(mode, best))
+@@ -5666,6 +5674,13 @@
+ 			fit = mode;
+ 	}
+ 
++	if (safe_1080p) {
++		list_for_each_entry(mode, &connector->probed_modes, head)
++			mode->type &= ~DRM_MODE_TYPE_PREFERRED;
++		safe_1080p->type |= DRM_MODE_TYPE_PREFERRED;
++		return;
++	}
++
+ 	if (!best)
+ 		return;
+ 	if (fit)
