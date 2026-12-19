@@ -5,28 +5,53 @@ Subject: [PATCH] kodi: add AudioEngine DTS:X / AV3A bridge client and
  transcode policy
 
 ---
- xbmc/cores/AudioEngine/CMakeLists.txt         |   5 +
- .../AudioEngine/Encoders/AEEncoderDTSX.cpp    | 470 ++++++++++++++++++
- .../AudioEngine/Encoders/AEEncoderDTSX.h      |  47 ++
- .../AudioEngine/Encoders/DtsxShmProtocol.h    | 134 +++++
- .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 256 +++++++++-
- .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  32 ++
- .../Engines/ActiveAE/ActiveAESettings.cpp     |  20 +
- xbmc/cores/AudioEngine/Utils/AEAudioFormat.h  |   5 +
- .../Utils/AEDTSXTranscodePolicy.cpp           | 419 ++++++++++++++++
- .../AudioEngine/Utils/AEDTSXTranscodePolicy.h | 101 ++++
- xbmc/cores/VideoPlayer/AudioSinkAE.cpp        |  11 +
- xbmc/cores/VideoPlayer/AudioSinkAE.h          |   2 +
- .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp   |   4 +
- .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |   1 +
- xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  17 +-
- 15 files changed, 1514 insertions(+), 10 deletions(-)
- create mode 100644 xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.cpp
- create mode 100644 xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.h
- create mode 100644 xbmc/cores/AudioEngine/Encoders/DtsxShmProtocol.h
- create mode 100644 xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.cpp
- create mode 100644 xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h
+ xbmc/application/ApplicationPlayer.cpp             |   10 
+ xbmc/cores/AudioEngine/CMakeLists.txt              |    5 
+ xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.cpp  |  470 ++++++++++++++++++++
+ xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.h    |   47 ++
+ xbmc/cores/AudioEngine/Encoders/DtsxShmProtocol.h  |  134 ++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp      |  328 +++++++++++++-
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h |   35 +
+ .../Engines/ActiveAE/ActiveAESettings.cpp          |   20 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h             |    6 
+ xbmc/cores/AudioEngine/Utils/AEAudioFormat.h       |    5 
+ .../AudioEngine/Utils/AEDTSXTranscodePolicy.cpp    |  419 ++++++++++++++++++
+ .../AudioEngine/Utils/AEDTSXTranscodePolicy.h      |  101 ++++
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp             |   11 
+ xbmc/cores/VideoPlayer/AudioSinkAE.h               |    2 
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp        |    4 
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp     |    1 
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp        |   17 +
+ 17 files changed, 1593 insertions(+), 22 deletions(-)
 
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index b63b9f6..396518b 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
+ #include "cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h"
+@@ -435,7 +436,14 @@ void CApplicationPlayer::SeekPercentage(float fPercent)
+ bool CApplicationPlayer::IsPassthrough() const
+ {
+   std::shared_ptr<const IPlayer> player = GetInternal();
+-  return (player && player->IsPassthrough());
++  if (!player)
++    return false;
++  if (player->IsPassthrough())
++    return true;
++  // Hades: treat ActiveAE lossless DTS:X / DTS-HD MA transcoding as passthrough for UI volume
++  // controls and indicators without altering CVideoPlayer::IsPassthrough() sync logic.
++  const IAE* ae = CServiceBroker::GetActiveAE();
++  return (ae && ae->IsDtsxTranscode());
+ }
+ 
+ bool CApplicationPlayer::CanSeek() const
 diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
 index d4b573d..bf663fa 100644
 --- a/xbmc/cores/AudioEngine/CMakeLists.txt
@@ -734,7 +759,7 @@ index 0000000..f9b2dc4
 +DTSX_STATIC_ASSERT(sizeof(DtsxEncChannel) == 192704, "DtsxEncChannel size mismatch");
 +DTSX_STATIC_ASSERT(sizeof(DtsxBridgeShm) == 324032, "DtsxBridgeShm size mismatch");
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index ada5d47..5825808 100644
+index ada5d47..153244b 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -17,7 +17,10 @@
@@ -756,6 +781,15 @@ index ada5d47..5825808 100644
  
  using namespace AE;
  using namespace ActiveAE;
+@@ -571,7 +575,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::VOLUME:
+           m_volume = *(float*)msg->data;
+           m_volumeScaled = CAEUtil::GainToScale(CAEUtil::PercentToGain(m_volume));
+-          if (m_sinkHasVolume)
++          if (m_sinkHasVolume && !m_dtsxTranscodeActive.load(std::memory_order_relaxed))
+             m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
+           return;
+         case CActiveAEControlProtocol::MUTE:
 @@ -1629,6 +1633,14 @@ AEAudioFormat CActiveAE::GetInputFormat(AEAudioFormat *desiredFmt)
  
  void CActiveAE::Configure(AEAudioFormat *desiredFmt)
@@ -771,15 +805,47 @@ index ada5d47..5825808 100644
    bool initSink = false;
  
    AEAudioFormat sinkInputFormat, inputFormat;
-@@ -1714,6 +1726,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1663,14 +1675,21 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+     FlushEngine();
+     m_sinkInitFailed = !InitSink();
+     if (m_sinkInitFailed)
++    {
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
+       return;
++    }
+     m_settings.driver = dev.driver;
+     m_currDevice = dev.name;
+     m_currentDeviceFollowsDefault =
+         requestedDefaultDevice || !IsSameDevice(m_openedDriver, m_openedDevice, dev);
+     initSink = true;
+     m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
+-    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
++    const bool dtsxRequest =
++        (m_mode == MODE_TRANSCODE &&
++         m_sinkRequestFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA);
++    if (!dtsxRequest)
++      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
+ 
+     if (m_sinkRequestFormat.m_dataFormat != AE_FMT_RAW)
+     {
+@@ -1714,6 +1733,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
  
      delete m_encoder;
      m_encoder = NULL;
 +    m_dtsxInputLayout.Reset();
++    m_dtsxTranscodeActive.store(false, std::memory_order_release);
  
      if (m_encoderBuffers)
      {
-@@ -1749,20 +1762,56 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1737,6 +1758,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+     AEAudioFormat outputFormat;
+     if (m_mode == MODE_RAW)
+     {
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
+       inputFormat.m_frames = m_sinkFormat.m_frames;
+       outputFormat = inputFormat;
+       sinkInputFormat = m_sinkFormat;
+@@ -1749,20 +1771,58 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
        outputFormat.m_sampleRate = 48000;
        outputFormat.m_streamInfo.m_type = m_sinkRequestFormat.m_streamInfo.m_type;
  
@@ -794,6 +860,7 @@ index ada5d47..5825808 100644
 +        delete m_encoder;
 +        m_encoder = nullptr;
 +        m_dtsxInputLayout.Reset();
++        m_dtsxTranscodeActive.store(false, std::memory_order_release);
 +        if (m_encoderBuffers)
 +          m_discardBufferPools.push_back(std::move(m_encoderBuffers));
 +      }
@@ -818,6 +885,7 @@ index ada5d47..5825808 100644
 +            delete m_encoder;
 +            m_encoder = nullptr;
 +            m_dtsxInputLayout.Reset();
++            m_dtsxTranscodeActive.store(false, std::memory_order_release);
 +            SetDtsxLibraryReady(false);
 +            if (m_encoderBuffers)
 +              m_discardBufferPools.push_back(std::move(m_encoderBuffers));
@@ -840,15 +908,16 @@ index ada5d47..5825808 100644
          {
            CLog::Log(LOGERROR,
                      "ActiveAE - the encoder of {} did not open: multichannel tracks that Kodi "
-@@ -1781,6 +1830,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1781,6 +1841,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
  
        outputFormat.m_channelLayout = m_encoderFormat.m_channelLayout;
        outputFormat.m_frames = m_encoderFormat.m_frames;
 +      m_dtsxInputLayout = wantDtsx ? inputFormat.m_channelLayout : CAEChannelInfo{};
++      m_dtsxTranscodeActive.store(wantDtsx, std::memory_order_release);
  
        // encoder buffer
        if (m_encoder->GetCodecID() == AV_CODEC_ID_AC3 || m_encoder->GetCodecID() == AV_CODEC_ID_EAC3)
-@@ -1807,6 +1857,27 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1807,11 +1869,33 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
            m_encoderBuffers->Create(MAX_WATER_LEVEL*1000);
          }
        }
@@ -876,7 +945,13 @@ index ada5d47..5825808 100644
  
        sinkInputFormat = m_sinkFormat;
      }
-@@ -2232,12 +2303,26 @@ void CActiveAE::FlushEngine(bool discardOutput)
+     else
+     {
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
+       outputFormat = m_sinkFormat;
+       outputFormat.m_dataFormat = AE_IS_PLANAR(outputFormat.m_dataFormat) ? AE_FMT_FLOATP : AE_FMT_FLOAT;
+       outputFormat.m_frameSize = outputFormat.m_channelLayout.Count() *
+@@ -2232,12 +2316,27 @@ void CActiveAE::FlushEngine(bool discardOutput)
    if (m_mode == MODE_TRANSCODE && m_encoder)
    {
      AEAudioFormat encFormat = m_encoderFormat;
@@ -899,12 +974,13 @@ index ada5d47..5825808 100644
 +      delete m_encoder;
 +      m_encoder = nullptr;
 +      m_dtsxInputLayout.Reset();
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
 +      SetDtsxLibraryReady(false);
 +    }
      else
      {
        CLog::Log(LOGERROR, "ActiveAE::{} - failed to re-initialize encoder on flush", __FUNCTION__);
-@@ -3064,12 +3149,77 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+@@ -3064,12 +3163,77 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
    if (mode)
      *mode = MODE_PCM;
  
@@ -983,7 +1059,7 @@ index ada5d47..5825808 100644
    // transcode
    else if (settings.channels <= AE_CH_LAYOUT_2_0 && // no multichannel pcm
             settings.passthrough &&
-@@ -3239,9 +3389,16 @@ void CActiveAE::SayBackCentre(AE::PCM::BackCentre why,
+@@ -3239,9 +3403,16 @@ void CActiveAE::SayBackCentre(AE::PCM::BackCentre why,
  
  bool CActiveAE::NeedReconfigureBuffers()
  {
@@ -1001,7 +1077,103 @@ index ada5d47..5825808 100644
    return newFormat.m_dataFormat != m_sinkRequestFormat.m_dataFormat ||
        newFormat.m_channelLayout != m_sinkRequestFormat.m_channelLayout ||
        newFormat.m_sampleRate != m_sinkRequestFormat.m_sampleRate;
-@@ -5040,10 +5197,92 @@ bool CActiveAE::KeptOnByUser(const std::string& device,
+@@ -3559,6 +3730,7 @@ bool CActiveAE::RunStages()
+           allStreamsReady = false;
+       }
+ 
++      const bool dtsxTranscode = m_dtsxTranscodeActive.load(std::memory_order_relaxed);
+       bool needClamp = false;
+       for (it = m_streams.begin(); it != m_streams.end() && allStreamsReady; ++it)
+       {
+@@ -3587,6 +3759,20 @@ bool CActiveAE::RunStages()
+             out = (*it)->m_processingBuffers->m_outputSamples.front();
+             (*it)->m_processingBuffers->m_outputSamples.pop_front();
+ 
++            // Keep lossless DTS:X / DTS-HD MA input at unity gain, matching raw passthrough.
++            if (dtsxTranscode)
++            {
++              if ((*it)->m_fadingSamples != 0)
++              {
++                (*it)->m_volume = (*it)->m_fadingTarget;
++                (*it)->m_fadingSamples = 0;
++                std::unique_lock lock((*it)->m_streamLock);
++                (*it)->m_streamFading = false;
++              }
++              busy = true;
++              continue;
++            }
++
+             int nb_floats = out->pkt->nb_samples * out->pkt->config.channels / out->pkt->planes;
+             int nb_loops = 1;
+             float fadingStep = 0.0f;
+@@ -3668,13 +3854,23 @@ bool CActiveAE::RunStages()
+             int nb_loops = 1;
+             float fadingStep = 0.0f;
+ 
++            if (dtsxTranscode)
++            {
++              if ((*it)->m_fadingSamples != 0)
++              {
++                (*it)->m_volume = (*it)->m_fadingTarget;
++                (*it)->m_fadingSamples = 0;
++                std::unique_lock lock((*it)->m_streamLock);
++                (*it)->m_streamFading = false;
++              }
++            }
+             // fading
+-            if ((*it)->m_fadingSamples == -1)
++            if (!dtsxTranscode && (*it)->m_fadingSamples == -1)
+             {
+               (*it)->m_fadingSamples = m_internalFormat.m_sampleRate * (float)(*it)->m_fadingTime / 1000.0f;
+               (*it)->m_volume = (*it)->m_fadingBase;
+             }
+-            if ((*it)->m_fadingSamples > 0)
++            if (!dtsxTranscode && (*it)->m_fadingSamples > 0)
+             {
+               nb_floats = mix->pkt->config.channels / mix->pkt->planes;
+               nb_loops = mix->pkt->nb_samples;
+@@ -3685,7 +3881,8 @@ bool CActiveAE::RunStages()
+ 
+             // for streams amplification of turned off downmix normalization
+             // we need to run on a per sample basis
+-            if ((*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize())
++            if (!dtsxTranscode &&
++                ((*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize()))
+             {
+               nb_floats = out->pkt->config.channels / out->pkt->planes;
+               nb_loops = out->pkt->nb_samples;
+@@ -3707,8 +3904,8 @@ bool CActiveAE::RunStages()
+               }
+ 
+               // volume for stream
+-              float volume = (*it)->m_volume * (*it)->m_rgain;
+-              if(nb_loops > 1)
++              float volume = dtsxTranscode ? 1.0f : ((*it)->m_volume * (*it)->m_rgain);
++              if (!dtsxTranscode && nb_loops > 1)
+                 volume *= (*it)->m_limiter.Run((float**)mix->pkt->data, mix->pkt->config.channels, i*nb_floats, mix->pkt->planes > 1);
+ 
+               for(int j=0; j<out->pkt->planes && j<mix->pkt->planes; j++)
+@@ -3809,10 +4006,15 @@ bool CActiveAE::RunStages()
+             m_vizBuffers->Flush();
+         }
+ 
+-        // mix gui sounds
+-        MixSounds(*(out->pkt));
+-        if (!m_sinkHasVolume || m_muted)
+-          Deamplify(*(out->pkt));
++        // Hades: keep lossless DTS:X / DTS-HD MA transcode output untouched by GUI sounds,
++        // software volume, or mute, matching raw passthrough.
++        if (!dtsxTranscode)
++        {
++          // mix gui sounds
++          MixSounds(*(out->pkt));
++          if (!m_sinkHasVolume || m_muted)
++            Deamplify(*(out->pkt));
++        }
+ 
+         if (m_mode == MODE_TRANSCODE && m_encoder)
+         {
+@@ -5040,10 +5242,92 @@ bool CActiveAE::KeptOnByUser(const std::string& device,
    return kept.has_value();
  }
  
@@ -1094,7 +1266,19 @@ index ada5d47..5825808 100644
    // Hades: a device setting that the user has not chosen takes the output of the display first
    ChooseOutputsForTheDisplay();
    // Hades: ... and the display of each setting is kept (INTERNAL::OutputForDisplayInUse())
-@@ -6802,6 +7041,9 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
+@@ -6086,6 +6370,11 @@ bool CActiveAE::UsesDtsCoreFallback()
+       CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK);
+ }
+ 
++bool CActiveAE::IsDtsxTranscode() const
++{
++  return m_dtsxTranscodeActive.load(std::memory_order_acquire);
++}
++
+ bool CActiveAE::SupportsSilenceTimeout()
+ {
+   return true;
+@@ -6802,6 +7091,9 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
      return nullptr;
    }
  
@@ -1105,7 +1289,7 @@ index ada5d47..5825808 100644
      return NULL;
  
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
-index ded8c54..b5e40ea 100644
+index ded8c54..8fafadb 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 @@ -15,15 +15,18 @@
@@ -1127,7 +1311,15 @@ index ded8c54..b5e40ea 100644
  #include <queue>
  #include <string>
  #include <utility>
-@@ -486,6 +489,13 @@ protected:
+@@ -334,6 +337,7 @@ public:
+   bool SupportsRaw(AEAudioFormat &format) override;
+   bool SupportsSilenceTimeout() override;
+   bool UsesDtsCoreFallback() override;
++  bool IsDtsxTranscode() const override;
+   bool HasStereoAudioChannelCount() override;
+   bool HasHDAudioChannelCount() override;
+   bool SupportsQualityLevel(enum AEQuality level) override;
+@@ -486,6 +490,13 @@ protected:
                       const CAEChannelInfo& sent,
                       const std::string& device);
    void Configure(AEAudioFormat *desiredFmt = NULL);
@@ -1141,13 +1333,15 @@ index ded8c54..b5e40ea 100644
    AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
    CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
    void DiscardStream(CActiveAEStream *stream);
-@@ -601,6 +611,28 @@ protected:
+@@ -601,6 +612,30 @@ protected:
    int m_channelsSetting{AE_CH_LAYOUT_2_0};
    //! What DolbyForDisplay() last logged, empty when it was not the case
    std::string m_dolbyForDisplayTold;
 +  //! Input channel layout active on CAEEncoderDTSX, and last logged DTS:X transcode decision
 +  CAEChannelInfo m_dtsxInputLayout;
 +  std::string m_dtsxTranscodeTold;
++  //! True while ActiveAE is actively encoding to lossless DTS:X / DTS-HD MA via CAEEncoderDTSX.
++  std::atomic<bool> m_dtsxTranscodeActive{false};
 +  //! Hades: per-category toggles and library readiness for lossless DTS:X / DTS-HD MA
 +  //! transcoding, read from service.multimedia.dtsx-bridge add-on settings (never from the main
 +  //! Kodi settings UI). m_dtsxStateLock guards the two values; m_dtsxRefreshLock serialises
@@ -1214,6 +1408,23 @@ index 1de04b2..f16bdae 100644
    const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
  
    std::unique_lock lock(m_cs);
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 2480f66..96a469f 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -237,6 +237,12 @@ public:
+    */
+   virtual bool UsesDtsCoreFallback() { return false; }
+ 
++  /*!
++   * \brief Hades: returns true if ActiveAE is currently transcoding decoded audio to lossless
++   *        DTS:X / DTS-HD MA via CAEEncoderDTSX.
++   */
++  virtual bool IsDtsxTranscode() const { return false; }
++
+   /*!
+    * \brief Returns true if the AudioEngine is currently configured for stereo audio
+    *
 diff --git a/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h b/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
 index c0638c1..b2af2e7 100644
 --- a/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
